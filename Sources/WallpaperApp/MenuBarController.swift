@@ -22,6 +22,13 @@ struct WallpaperSettings {
     static let fullscreenTakeoverKey = "FullscreenTakeover"
     static let shuffleDisplaysKey = "ShuffleDisplays"
 
+    static let persistedKeys: Set<String> = [
+        romsDirKey, moviesDirKey, columnsKey, rowsKey, rotationMinutesKey,
+        includeROMsWithoutMoviesKey, videoFilterKey, lowPowerModeKey,
+        takeoverControlsKey, takeoverShortcutKey, showDockIconKey,
+        showDesktopWallpaperKey, fullscreenTakeoverKey, shuffleDisplaysKey,
+    ]
+
     var romsDir: String?
     var moviesDir: String?
     var columns: Int
