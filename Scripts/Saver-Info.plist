@@ -9,7 +9,7 @@
 	<key>CFBundleExecutable</key>
 	<string>NESWallpaperSaver</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.ubernes.wallpaper.saver</string>
+	<string>tech.wolff.nes-wallpaper.saver</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>

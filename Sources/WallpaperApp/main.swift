@@ -150,6 +150,8 @@ for sig in [SIGTERM, SIGINT] {
     signalSources.append(source)
 }
 
+LegacyDefaultsMigration.run(to: Bundle.main.bundleIdentifier)
+
 let app = NSApplication.shared
 let showDockIcon = menuBarMode && WallpaperSettings.load().showDockIcon
 app.setActivationPolicy(showDockIcon ? .regular : .accessory)

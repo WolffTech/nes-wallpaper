@@ -11,7 +11,7 @@
 	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.ubernes.wallpaper</string>
+	<string>tech.wolff.nes-wallpaper</string>
 	<key>CFBundleName</key>
 	<string>NES Wallpaper</string>
 	<key>CFBundlePackageType</key>
