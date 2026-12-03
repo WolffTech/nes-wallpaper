@@ -103,42 +103,66 @@ final class SaverInstallModel: ObservableObject {
     @Published var installed = false
     @Published var lastError: String?
 
-    private static let bundled = Bundle.main
+    private static let defaultBundledURL = Bundle.main
         .url(forResource: "NES Wallpaper", withExtension: "saver")
-    private static let destination = FileManager.default
+    private static let defaultDestinationURL = FileManager.default
         .homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Screen Savers/NES Wallpaper.saver")
+    static let systemSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.ScreenSaver-Settings.extension")
 
-    var available: Bool { Self.bundled != nil }
+    private let bundledURL: URL?
+    private let destinationURL: URL
+    private let openURL: (URL) -> Void
+
+    init(
+        bundledURL: URL? = SaverInstallModel.defaultBundledURL,
+        destinationURL: URL = SaverInstallModel.defaultDestinationURL,
+        openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
+    ) {
+        self.bundledURL = bundledURL
+        self.destinationURL = destinationURL
+        self.openURL = openURL
+    }
+
+    var available: Bool { bundledURL != nil }
+
+    func statusSubtitle(loginItemAvailable: Bool, loginItemEnabled: Bool) -> String {
+        guard installed else { return "Not installed" }
+        if loginItemAvailable && !loginItemEnabled {
+            return "Installed \u{00B7} Launch at Login off"
+        }
+        return "Installed"
+    }
 
     func load() {
-        installed = FileManager.default.fileExists(atPath: Self.destination.path)
+        installed = FileManager.default.fileExists(atPath: destinationURL.path)
         lastError = nil
     }
 
     func install() {
-        guard let bundled = Self.bundled else { return }
+        guard let bundledURL else { return }
         let fm = FileManager.default
         do {
             try fm.createDirectory(
-                at: Self.destination.deletingLastPathComponent(),
+                at: destinationURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
             // Replace, not merge: stale Contents must never survive.
-            if fm.fileExists(atPath: Self.destination.path) {
-                try fm.removeItem(at: Self.destination)
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
             }
-            try fm.copyItem(at: bundled, to: Self.destination)
+            try fm.copyItem(at: bundledURL, to: destinationURL)
             lastError = nil
         } catch {
             lastError = error.localizedDescription
         }
-        load()
-        // Land the user where the saver is selected. The ScreenSaver pane
-        // moved under Wallpaper in macOS 26; the old URL still resolves.
-        if lastError == nil, let url = URL(
-            string: "x-apple.systempreferences:com.apple.ScreenSaver-Settings.extension") {
-            NSWorkspace.shared.open(url)
-        }
+        installed = fm.fileExists(atPath: destinationURL.path)
+    }
+
+    // The ScreenSaver pane moved under Wallpaper in macOS 26; the old URL still resolves.
+    func openSystemSettings() {
+        guard let url = Self.systemSettingsURL else { return }
+        openURL(url)
     }
 }
 
@@ -192,11 +216,12 @@ enum SettingsTab: Hashable {
     case library, display, controls, general
 }
 
-/// Selected tab. An ObservableObject rather than `@State` so the app still
-/// builds with the Command Line Tools toolchain, which has no SwiftUI macro
-/// plugin (`@State` is a macro; `@Published`/`@ObservedObject` are not).
+/// View-local UI state. An ObservableObject rather than `@State` so the app
+/// still builds with the Command Line Tools toolchain, which has no SwiftUI
+/// macro plugin (`@State` is a macro; `@Published`/`@ObservedObject` are not).
 final class SettingsTabModel: ObservableObject {
     @Published var tab = SettingsTab.library
+    @Published var showingSaverSetup = false
 }
 
 struct SettingsView: View {
@@ -239,6 +264,12 @@ struct SettingsView: View {
             .padding(12)
         }
         .frame(width: 520, height: 480)
+        .sheet(isPresented: $tabModel.showingSaverSetup) {
+            ScreenSaverSetupSheet(
+                saverInstall: saverInstall,
+                loginItem: loginItem,
+                onDismiss: { tabModel.showingSaverSetup = false })
+        }
     }
 
     @ViewBuilder private var selectedPane: some View {
@@ -323,19 +354,33 @@ struct SettingsView: View {
             }
             Section {
                 LabeledContent {
-                    Button(saverInstall.installed ? "Reinstall" : "Install") {
-                        saverInstall.install()
+                    if saverInstall.installed {
+                        HStack(spacing: 8) {
+                            Button("Open System Settings") {
+                                saverInstall.openSystemSettings()
+                            }
+                            Button("Reinstall") {
+                                saverInstall.install()
+                            }
+                            .disabled(!saverInstall.available)
+                        }
+                    } else {
+                        Button("Set Up\u{2026}") {
+                            saverInstall.load()
+                            loginItem.load()
+                            tabModel.showingSaverSetup = true
+                        }
+                        .disabled(!saverInstall.available)
                     }
-                    .disabled(!saverInstall.available)
                 } label: {
                     Text("Screen Saver")
-                    Text(saverInstall.installed ? "Installed" : "Not installed")
+                    Text(saverInstall.statusSubtitle(
+                        loginItemAvailable: loginItem.available,
+                        loginItemEnabled: loginItem.enabled))
                 }
             } footer: {
                 if let error = saverInstall.lastError {
                     note(Text(error).foregroundStyle(.red))
-                } else {
-                    note(Text("Plays the grid as your screen saver, including on the lock screen. After installing, pick \u{201C}NES Wallpaper\u{201D} in System Settings under Wallpaper \u{2192} Screen Saver. Turn on Launch at Login so the menu-bar app can start the grid when the saver activates."))
                 }
             }
             Section {
@@ -390,6 +435,161 @@ struct SettingsView: View {
         }
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         return url.path
+    }
+}
+
+struct ScreenSaverSetupSheet: View {
+    @ObservedObject var saverInstall: SaverInstallModel
+    @ObservedObject var loginItem: LoginItemModel
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Set Up Screen Saver")
+                    .font(.headline)
+                Text("Plays the grid as your screen saver, including on the lock screen.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+
+            VStack(spacing: 0) {
+                setupStep(
+                    number: 1,
+                    completed: saverInstall.installed,
+                    title: "Install Screen Saver",
+                    subtitle: "Copies NES Wallpaper.saver into ~/Library/Screen Savers.",
+                    error: saverInstall.lastError
+                ) {
+                    if saverInstall.installed {
+                        Text("Installed")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("Install") {
+                            saverInstall.install()
+                        }
+                        .disabled(!saverInstall.available)
+                    }
+                }
+
+                Divider()
+                    .padding(.leading, 48)
+
+                setupStep(
+                    number: 2,
+                    completed: loginItem.enabled,
+                    title: "Launch at Login",
+                    subtitle: "Keeps the menu-bar app running so the screen saver receives live frames.",
+                    error: loginItem.lastError
+                ) {
+                    Toggle("Launch at Login", isOn: Binding(
+                        get: { loginItem.enabled },
+                        set: { loginItem.set($0) }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .disabled(!loginItem.available)
+                }
+
+                Divider()
+                    .padding(.leading, 48)
+
+                setupStep(
+                    number: 3,
+                    completed: false,
+                    title: "Choose \u{201C}NES Wallpaper\u{201D} in System Settings",
+                    subtitle: "Pick \u{201C}NES Wallpaper\u{201D} under Wallpaper \u{2192} Screen Saver.",
+                    error: nil
+                ) {
+                    Button("Open System Settings") {
+                        saverInstall.openSystemSettings()
+                    }
+                    .disabled(!saverInstall.installed)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5)
+            )
+            .padding(.horizontal, 20)
+
+            Divider()
+                .padding(.top, 20)
+
+            HStack {
+                Spacer()
+                Button("Done") {
+                    onDismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 480)
+    }
+
+    private func setupStep<Control: View>(
+        number: Int,
+        completed: Bool,
+        title: String,
+        subtitle: String,
+        error: String?,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            stepBadge(number: number, completed: completed)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body.weight(.medium))
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let error {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            control()
+                .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private func stepBadge(number: Int, completed: Bool) -> some View {
+        if completed {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(.green)
+                .frame(width: 22, height: 22)
+        } else {
+            Circle()
+                .fill(Color.secondary.opacity(0.18))
+                .frame(width: 20, height: 20)
+                .overlay(
+                    Text("\(number)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                )
+                .frame(width: 22, height: 22)
+        }
     }
 }
 
@@ -455,6 +655,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     // Hide instead of tearing anything down; the controller is reused.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        tabModel.showingSaverSetup = false
         controls.cancelAllRecording()
         sender.orderOut(nil)
         return false
