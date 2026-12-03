@@ -261,8 +261,6 @@ struct SettingsView: View {
                 }
                 Toggle("Include games without movies",
                        isOn: $model.includeROMsWithoutMovies)
-            } footer: {
-                note(Text("Movies (.fm2) are matched to ROMs (.nes) by the checksum in their header. Games without a matching movie play their title or attract screen."))
             }
         }
         .formStyle(.grouped)
@@ -280,8 +278,6 @@ struct SettingsView: View {
                 Toggle("Shuffle tiles on each display", isOn: Binding(
                     get: { model.shuffleDisplays },
                     set: { model.setShuffleDisplays($0) }))
-            } footer: {
-                note(Text("Every display shows this grid. Shuffle gives extra displays the same games in a different order; it applies immediately."))
             }
             Section {
                 Picker("Video Filter", selection: $model.videoFilter) {
@@ -289,30 +285,22 @@ struct SettingsView: View {
                         Text($0.displayName).tag($0)
                     }
                 }
-            } footer: {
-                note(Text("CRT and smoothing filters, rendered per tile by the emulator."))
-            }
-            Section {
                 LabeledContent("Rotate Every") {
                     TextField("Minutes", value: $model.rotationMinutes, format: .number)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 50)
                         .labelsHidden()
+                    Text(model.rotationMinutes == 1 ? "minute" : "minutes")
+                        .foregroundStyle(.secondary)
                     Stepper("Minutes", value: $model.rotationMinutes, in: 0...1440)
                         .labelsHidden()
                 }
-            } footer: {
-                note(Text("Minutes between game rotations. 0 means never rotate."))
             }
-            Section {
+            Section("While Playing") {
                 Toggle("Enlarge game to full screen",
                        isOn: Binding(
                            get: { controls.fullscreenTakeover },
                            set: { controls.setFullscreenTakeover($0) }))
-            } header: {
-                Text("While Playing")
-            } footer: {
-                note(Text("The game you take over fills its display; other displays keep the dimmed grid. When off, the game keeps its tile size. Takes effect immediately; no need to press Apply."))
             }
         }
         .formStyle(.grouped)
@@ -322,27 +310,15 @@ struct SettingsView: View {
         Form {
             Section {
                 Toggle("Show App Icon in Dock", isOn: $model.showDockIcon)
-            } footer: {
-                note(Text("When off, NES Wallpaper appears only in the menu bar."))
-            }
-            Section {
                 Toggle("Show Wallpaper on Desktop",
                        isOn: $model.showDesktopWallpaper)
-            } footer: {
-                note(Text("When off, the emulator grid runs only while the NES Wallpaper screen saver is active."))
-            }
-            Section {
                 Toggle("Launch at Login", isOn: Binding(
                     get: { loginItem.enabled },
                     set: { loginItem.set($0) }))
                     .disabled(!loginItem.available)
             } footer: {
-                if !loginItem.available {
-                    note(Text("Available when running the installed app (see Scripts/make-app.sh)."))
-                } else if let error = loginItem.lastError {
+                if let error = loginItem.lastError {
                     note(Text(error).foregroundStyle(.red))
-                } else {
-                    note(Text("Takes effect immediately; no need to press Apply."))
                 }
             }
             Section {
@@ -356,9 +332,7 @@ struct SettingsView: View {
                     Text(saverInstall.installed ? "Installed" : "Not installed")
                 }
             } footer: {
-                if !saverInstall.available {
-                    note(Text("Available when running the installed app (see Scripts/make-app.sh)."))
-                } else if let error = saverInstall.lastError {
+                if let error = saverInstall.lastError {
                     note(Text(error).foregroundStyle(.red))
                 } else {
                     note(Text("Plays the grid as your screen saver, including on the lock screen. After installing, pick \u{201C}NES Wallpaper\u{201D} in System Settings under Wallpaper \u{2192} Screen Saver. Turn on Launch at Login so the menu-bar app can start the grid when the saver activates."))
@@ -376,12 +350,6 @@ struct SettingsView: View {
                     get: { updates.automaticallyChecks },
                     set: { updates.setAutomaticallyChecks($0) }))
                     .disabled(!updates.available)
-            } footer: {
-                if !updates.available {
-                    note(Text("Available when running the installed app (see Scripts/make-app.sh)."))
-                } else {
-                    note(Text("Takes effect immediately; no need to press Apply. Updates are downloaded from GitHub Releases."))
-                }
             }
         }
         .formStyle(.grouped)

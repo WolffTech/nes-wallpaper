@@ -366,9 +366,12 @@ struct ControlsPane: View {
             } header: {
                 Text("Global Shortcut")
             } footer: {
-                shortcutFooter
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let message = model.shortcutMessage {
+                    Text(message)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             Section("D-Pad") {
                 ForEach(Self.dPad, id: \.1) { row(label: $0.0, button: $0.1) }
@@ -381,27 +384,16 @@ struct ControlsPane: View {
                     Button("Restore Defaults") { model.restoreDefaults() }
                 }
             } footer: {
-                footerText
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let message = model.message {
+                    Text(message)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .formStyle(.grouped)
         .background(KeyCaptureView(model: model))
-    }
-
-    private var shortcutFooter: Text {
-        if let message = model.shortcutMessage {
-            return Text(message).foregroundStyle(.red)
-        }
-        return Text("Works from any app. Press Esc to cancel recording. Changes take effect immediately.")
-    }
-
-    private var footerText: Text {
-        if let message = model.message {
-            return Text(message).foregroundStyle(.red)
-        }
-        return Text("Click a control, then press the key to assign. Esc always ends a live session and can\u{2019}t be reassigned. Changes take effect immediately for the next takeover.")
     }
 
     private func row(label: String, button: String) -> some View {
