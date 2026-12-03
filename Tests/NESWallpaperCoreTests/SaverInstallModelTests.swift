@@ -77,6 +77,44 @@ final class SaverInstallModelTests: XCTestCase {
         }
     }
 
+    func testUninstallRemovesInstalledBundle() throws {
+        try withTempDirectory { dir in
+            let destination = dir.appendingPathComponent("NES Wallpaper.saver")
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+            try Data("saver".utf8).write(to: destination.appendingPathComponent("Info.plist"))
+
+            let model = SaverInstallModel(
+                bundledURL: nil,
+                destinationURL: destination,
+                openURL: { _ in })
+
+            model.load()
+            XCTAssertTrue(model.installed)
+
+            model.uninstall()
+
+            XCTAssertFalse(model.installed)
+            XCTAssertNil(model.lastError)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        }
+    }
+
+    func testUninstallWhenMissingClearsStateWithoutError() throws {
+        try withTempDirectory { dir in
+            let destination = dir.appendingPathComponent("NES Wallpaper.saver")
+            let model = SaverInstallModel(
+                bundledURL: nil,
+                destinationURL: destination,
+                openURL: { _ in })
+            model.installed = true
+
+            model.uninstall()
+
+            XCTAssertFalse(model.installed)
+            XCTAssertNil(model.lastError)
+        }
+    }
+
     func testOpenSystemSettingsOpensScreenSaverPane() throws {
         let expectedURL = try XCTUnwrap(SaverInstallModel.systemSettingsURL)
         var openedURLs: [URL] = []

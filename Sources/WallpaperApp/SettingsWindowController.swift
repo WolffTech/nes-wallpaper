@@ -159,6 +159,19 @@ final class SaverInstallModel: ObservableObject {
         installed = fm.fileExists(atPath: destinationURL.path)
     }
 
+    func uninstall() {
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+        installed = fm.fileExists(atPath: destinationURL.path)
+    }
+
     // The ScreenSaver pane moved under Wallpaper in macOS 26; the old URL still resolves.
     func openSystemSettings() {
         guard let url = Self.systemSettingsURL else { return }
@@ -354,24 +367,12 @@ struct SettingsView: View {
             }
             Section {
                 LabeledContent {
-                    if saverInstall.installed {
-                        HStack(spacing: 8) {
-                            Button("Open System Settings") {
-                                saverInstall.openSystemSettings()
-                            }
-                            Button("Reinstall") {
-                                saverInstall.install()
-                            }
-                            .disabled(!saverInstall.available)
-                        }
-                    } else {
-                        Button("Set Up\u{2026}") {
-                            saverInstall.load()
-                            loginItem.load()
-                            tabModel.showingSaverSetup = true
-                        }
-                        .disabled(!saverInstall.available)
+                    Button(saverInstall.installed ? "Manage\u{2026}" : "Set Up\u{2026}") {
+                        saverInstall.load()
+                        loginItem.load()
+                        tabModel.showingSaverSetup = true
                     }
+                    .disabled(!saverInstall.installed && !saverInstall.available)
                 } label: {
                     Text("Screen Saver")
                     Text(saverInstall.statusSubtitle(
@@ -446,7 +447,7 @@ struct ScreenSaverSetupSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Set Up Screen Saver")
+                Text("Screen Saver")
                     .font(.headline)
                 Text("Plays the grid as your screen saver, including on the lock screen.")
                     .font(.subheadline)
@@ -524,7 +525,16 @@ struct ScreenSaverSetupSheet: View {
             Divider()
                 .padding(.top, 20)
 
-            HStack {
+            HStack(spacing: 8) {
+                if saverInstall.installed {
+                    Button("Reinstall") {
+                        saverInstall.install()
+                    }
+                    .disabled(!saverInstall.available)
+                    Button("Uninstall", role: .destructive) {
+                        saverInstall.uninstall()
+                    }
+                }
                 Spacer()
                 Button("Done") {
                     onDismiss()
