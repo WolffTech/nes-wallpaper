@@ -32,6 +32,56 @@ final class FCEUXOutputTests: XCTestCase {
         XCTAssertEqual(loaded, 1)
     }
 
+    func testRejectsNES2WithoutProgramROMAndCanLoadNextGame() throws {
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fceux-rom-tests.\(getpid())", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let invalidROM = support.appendingPathComponent("missing-prg.nes")
+        var chrOnlyROM = Fixtures.makeROMData(seed: 0, payloadSize: 8192)
+        chrOnlyROM[5] = 1
+        chrOnlyROM[7] = 0x08
+        try chrOnlyROM.write(to: invalidROM)
+
+        XCTAssertNotEqual(fceux_init(support.path), 0)
+        defer { fceux_close_game() }
+        XCTAssertEqual(fceux_load_game(invalidROM.path), 0)
+        let validROM = testDataDirectory.appendingPathComponent("nestest.nes")
+        XCTAssertNotEqual(fceux_load_game(validROM.path), 0)
+        XCTAssertNotNil(fceux_run_frame(0))
+    }
+
+    func testBinaryMovieIgnoresNegativeLengthAndPlaysAvailableFrames() throws {
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fceux-movie-tests.\(getpid())", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let movie = support.appendingPathComponent("negative-length.fm2")
+        let header = Fixtures.fm2Text(checksumLine: nil, frames: 0, romFilename: "nestest")
+        var data = Data((header + "port2 0\nbinary 1\nlength -2\n|").utf8)
+        let idleFrame = Data([0, 0, 0])
+        data.append(idleFrame)
+        data.append(idleFrame)
+        try data.write(to: movie)
+
+        XCTAssertNotEqual(fceux_init(support.path), 0)
+        let rom = testDataDirectory.appendingPathComponent("nestest.nes")
+        XCTAssertNotEqual(fceux_load_game(rom.path), 0)
+        defer { fceux_close_game() }
+        XCTAssertNotEqual(fceux_load_movie(movie.path), 0)
+        for frame in 1...2 {
+            _ = fceux_run_frame(2)
+            XCTAssertEqual(fceux_movie_frame(), Int32(frame))
+            XCTAssertNotEqual(fceux_movie_is_playing(), 0)
+        }
+        _ = fceux_run_frame(2)
+        XCTAssertEqual(fceux_movie_is_playing(), 0)
+    }
+
     func testDirectOutputMatchesInternalBufferAndNoOutputModeIsExact() throws {
         let support = FileManager.default.temporaryDirectory
             .appendingPathComponent("fceux-output-tests.\(getpid())", isDirectory: true)

@@ -31,7 +31,8 @@ use under version 2 or, at the recipient's option, a later version. NES
 Wallpaper distributes the combined work under version 2.
 
 - Upstream: <https://github.com/TASEmulators/fceux>
-- Vendored revision: `a62b868e9247c4aafd66f597cdfa8d2609704087`
+- Vendored release: [v2.8.1](https://github.com/TASEmulators/fceux/releases/tag/v2.8.1)
+  (`96a1db9b98e553a8514a1d63c1bcf8ae8bb7c1e8`)
 - License text: `LICENSE`
 - Vendoring and modification details: `vendor/VENDOR.md`
 

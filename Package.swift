@@ -25,6 +25,7 @@ let package = Package(
             name: "CFCEUX",
             path: "Sources/CFCEUX",
             exclude: [
+                "fceux/fceu.cpp",
                 "fceux/fir",
                 "fceux/palettes/conv.cpp",
                 "fceux/ops.inc",
