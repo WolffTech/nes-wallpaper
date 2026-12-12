@@ -17,7 +17,7 @@ let package = Package(
         // XCFramework so plain `swift build` works without Xcode. Exact pin;
         // Sparkle's own manifest pins the artifact checksum, and
         // Scripts/make-app.sh embeds the framework into the app bundle.
-        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.9.5"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),
     ],
     targets: [
         // FCEUX core (vendored, see vendor/VENDOR.md) plus a C shim.
