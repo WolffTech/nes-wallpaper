@@ -32,6 +32,12 @@
 #include "utils/endian.h"
 #include "utils/memory.h"
 #include "utils/md5.h"
+
+// Must precede unzip.h: minizip-ng would otherwise include zlib-ng.h, which conflicts with zlib.h
+#ifndef WIN32
+#include <zlib.h>
+#endif
+
 #ifdef _SYSTEM_MINIZIP
 #ifdef __linux
 #include <minizip/unzip.h>
@@ -49,10 +55,6 @@
 #include "driver.h"
 #include "utils/xstring.h"
 
-#ifndef WIN32
-#include <zlib.h>
-#endif
-
 using namespace std;
 
 bool bindSavestate = true;	//Toggle that determines if a savestate filename will include the movie filename
@@ -64,7 +66,7 @@ static char FileBaseDirectory[2048];
 
 void ApplyIPS(FILE *ips, FCEUFILE* fp)
 {
-	uint8 header[5];
+	uint8 header[5]={0};
 	uint32 count=0;
 
 	if(!ips) return;
@@ -115,11 +117,13 @@ void ApplyIPS(FILE *ips, FCEUFILE* fp)
 			}
 			b=fgetc(ips);
 			start=buf+offset;
-			do
+			// A run length of 0 underflows the uint16 size counter in a
+			// do/while(--size) loop and writes 65536 bytes out of bounds.
+			while(size--)
 			{
 				*start=b;
 				start++;
-			} while(--size);
+			}
 		}
 		else		/* Normal patch */
 		{
@@ -272,13 +276,32 @@ FCEUFILE * FCEU_fopen(const char *path, const char *ipsfn, const char *mode, cha
 	std::string archive,fname,fileToOpen;
 	FCEU_SplitArchiveFilename(path,archive,fname,fileToOpen);
 
+	bool rawRom = false;
+	if (read && archive.empty())
+	{
+		FILE *fp = FCEUD_UTF8fopen(fileToOpen.c_str(), "rb");
+		if (fp)
+		{
+			uint8 header[16] = {};
+			size_t bytesRead = fread(header, 1, sizeof(header), fp);
+			fclose(fp);
+
+			rawRom = (bytesRead >= 4 &&
+				(!memcmp(header, "NES\x1a", 4) ||
+				 !memcmp(header, "FDS\x1a", 4) ||
+				 !memcmp(header, "UNIF", 4))) ||
+				(bytesRead >= 5 && !memcmp(header, "NESM\x1a", 5)) ||
+				(bytesRead >= 15 && !memcmp(header + 1, "*NINTENDO-HVC*", 14));
+		}
+	}
 
 	//try to setup the ips file
 	if(ipsfn && read)
 		ipsfile=FCEUD_UTF8fopen(ipsfn,"rb");
 	if(read)
 	{
-		ArchiveScanRecord asr = FCEUD_ScanArchive(fileToOpen);
+		// ROM data can contain an archive signature in its payload; trust its file header first.
+		ArchiveScanRecord asr = rawRom ? ArchiveScanRecord() : FCEUD_ScanArchive(fileToOpen);
 		if (asr.numFilesInArchive < 0)
 		{
 			// error occurred, return
@@ -302,6 +325,7 @@ FCEUFILE * FCEU_fopen(const char *path, const char *ipsfn, const char *mode, cha
 
 
 			//try to read a zip file
+			if (!rawRom)
 			{
 				fceufp = TryUnzip(fileToOpen);
 				if(fceufp) {
@@ -523,6 +547,14 @@ std::string  FCEU_GetPath(int type)
 				return BaseDirectory + PSS + "movies";
 			break;
 		}
+		case FCEUMKF_SNAP:
+		{
+			if(odirs[FCEUIOD_SNAPS])
+				return (odirs[FCEUIOD_SNAPS]);
+			else
+				return BaseDirectory + PSS + "snaps";
+			break;
+		}
 		case FCEUMKF_MEMW:
 		{
 			if(odirs[FCEUIOD_MEMW])
@@ -585,8 +617,6 @@ std::string  FCEU_GetPath(int type)
 
 std::string FCEU_MakePath(int type, const char* filebase)
 {
-	char ret[FILENAME_MAX];
-
 	switch(type)
 	{
 		case FCEUMKF_MOVIE:
@@ -602,7 +632,7 @@ std::string FCEU_MakePath(int type, const char* filebase)
 				return BaseDirectory + PSS + "fcs" + PSS + filebase;
 			break;
 	}
-	return ret;
+	return "";
 }
 
 std::string FCEU_MakeFName(int type, int id1, const char *cd1)
