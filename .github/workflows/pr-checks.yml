@@ -57,8 +57,8 @@ jobs:
             runner: macos-15
             developer_dir: /Applications/Xcode_16.0.app/Contents/Developer
           - name: current
-            runner: macos-15
-            developer_dir: /Applications/Xcode_16.4.app/Contents/Developer
+            runner: macos-26
+            developer_dir: /Applications/Xcode_26.6.app/Contents/Developer
     env:
       DEVELOPER_DIR: ${{ matrix.developer_dir }}
 
