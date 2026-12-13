@@ -146,7 +146,7 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "$DMG" "$APPCAST" "$SOURCE_ZIP" --clobber
           else
             gh release create "$GITHUB_REF_NAME" \
-              --title "NES Wallpaper $APP_VERSION" \
+              --title "$GITHUB_REF_NAME" \
               --generate-notes \
               --verify-tag \
               "$DMG" "$APPCAST" "$SOURCE_ZIP"
