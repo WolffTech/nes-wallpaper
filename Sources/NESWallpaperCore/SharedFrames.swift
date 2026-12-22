@@ -109,6 +109,63 @@ public enum SharedFrames {
         try JSONEncoder().encode(manifest).write(to: url, options: .atomic)
     }
 
+    public struct FileStamp: Equatable {
+        public let device: Int32
+        public let inode: UInt64
+        public let mtimeSeconds: Int
+        public let mtimeNanoseconds: Int
+        public let size: Int64
+
+        public static func of(url: URL) -> FileStamp? {
+            var info = stat()
+            let exists = url.withUnsafeFileSystemRepresentation { path in
+                guard let path else { return false }
+                return stat(path, &info) == 0
+            }
+            guard exists else { return nil }
+            return FileStamp(
+                device: info.st_dev,
+                inode: info.st_ino,
+                mtimeSeconds: info.st_mtimespec.tv_sec,
+                mtimeNanoseconds: info.st_mtimespec.tv_nsec,
+                size: info.st_size)
+        }
+    }
+
+    public final class ManifestReader {
+        private struct Cache {
+            let stamp: FileStamp
+            let manifest: Manifest?
+        }
+
+        private let url: URL
+        private let decode: (URL) -> Manifest?
+        private var cache: Cache?
+
+        public init(url: URL = manifestURL) {
+            self.url = url
+            self.decode = SharedFrames.readManifest(from:)
+        }
+
+        init(url: URL, decode: @escaping (URL) -> Manifest?) {
+            self.url = url
+            self.decode = decode
+        }
+
+        public func read() -> Manifest? {
+            guard let stamp = FileStamp.of(url: url) else {
+                cache = nil
+                return nil
+            }
+            if let cache, cache.stamp == stamp {
+                return cache.manifest
+            }
+            let manifest = decode(url)
+            cache = Cache(stamp: stamp, manifest: manifest)
+            return manifest
+        }
+    }
+
     public static func readManifest(from url: URL = manifestURL) -> Manifest? {
         guard let data = try? Data(contentsOf: url),
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
