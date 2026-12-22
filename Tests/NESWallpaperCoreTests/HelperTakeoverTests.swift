@@ -84,4 +84,56 @@ final class HelperTakeoverTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 3) { tile.moviePlaying },
                       "release did not restart movie playback")
     }
+
+    func testLowPowerBatchingPauseResumeAndModeSwitches() throws {
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: helperURL.path),
+            "nes-helper not built next to the test bundle")
+
+        let shmName = NSTemporaryDirectory() + "nes.lowpower.\(getpid()).frame"
+        defer { unlink(shmName) }
+
+        let tile = try TileProcess(
+            helper: helperURL, shmName: shmName,
+            rom: testDataDirectory.appendingPathComponent("nestest.nes").path,
+            movie: testDataDirectory.appendingPathComponent("nestest.fm2").path,
+            loop: true,
+            lowPowerMode: true)
+        defer { tile.terminate() }
+
+        XCTAssertTrue(tile.openSharedMemory(timeout: 10), "helper never published")
+        XCTAssertTrue(waitUntil(timeout: 5) { tile.frameCount >= 5 && tile.moviePlaying },
+                      "low-power playback never advanced")
+
+        tile.pause()
+        usleep(100_000)
+        let pausedCount = tile.frameCount
+        usleep(200_000)
+        XCTAssertEqual(tile.frameCount, pausedCount, "paused helper kept publishing")
+
+        tile.resume()
+        XCTAssertTrue(waitUntil(timeout: 3) { tile.frameCount > pausedCount &+ 3 },
+                      "helper did not resume publishing")
+
+        tile.setLowPowerMode(false)
+        let afterNormalToggle = tile.frameCount
+        XCTAssertTrue(waitUntil(timeout: 3) { tile.frameCount > afterNormalToggle &+ 10 },
+                      "helper stalled after switching to normal power")
+
+        tile.setLowPowerMode(true)
+        let afterLowPowerToggle = tile.frameCount
+        XCTAssertTrue(waitUntil(timeout: 3) { tile.frameCount > afterLowPowerToggle &+ 5 },
+                      "helper stalled after switching back to low power")
+
+        tile.beginTakeover()
+        XCTAssertTrue(waitUntil(timeout: 3) { !tile.moviePlaying },
+                      "takeover did not stop movie playback in low power mode")
+        let afterTakeover = tile.frameCount
+        XCTAssertTrue(waitUntil(timeout: 3) { tile.frameCount > afterTakeover &+ 10 },
+                      "taken-over helper did not publish at full rate")
+
+        tile.endTakeover()
+        XCTAssertTrue(waitUntil(timeout: 3) { tile.moviePlaying },
+                      "release in low power mode did not restart movie")
+    }
 }

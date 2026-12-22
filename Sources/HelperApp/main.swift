@@ -70,59 +70,7 @@ guard !badArgs, let shmName, let romPath, let filter = filterMap[filterName] els
     exit(2)
 }
 
-// Control state shared between the main loop, signal sources, and stdin.
-// The condition lets a paused helper sleep indefinitely instead of waking at
-// the emulation cadence just to discover that it is still paused.
-let stateCondition = NSCondition()
-var wantQuit = false
-var paused = false
-var lowPowerMode = initialLowPowerMode
-var takenOver = false
-var padButtons: UInt8 = 0
-
-func setQuit() {
-    stateCondition.lock()
-    wantQuit = true
-    stateCondition.broadcast()
-    stateCondition.unlock()
-}
-func setPaused(_ value: Bool) {
-    stateCondition.lock()
-    paused = value
-    stateCondition.broadcast()
-    stateCondition.unlock()
-}
-func setLowPowerMode(_ value: Bool) {
-    stateCondition.lock()
-    lowPowerMode = value
-    stateCondition.broadcast()
-    stateCondition.unlock()
-}
-func setTakenOver(_ value: Bool) {
-    stateCondition.lock()
-    takenOver = value
-    if !value { padButtons = 0 }
-    stateCondition.broadcast()
-    stateCondition.unlock()
-}
-func setPadButtons(_ value: UInt8) {
-    stateCondition.lock()
-    padButtons = value
-    stateCondition.unlock()
-}
-func readState() -> (quit: Bool, paused: Bool, lowPower: Bool, takenOver: Bool, pad: UInt8) {
-    stateCondition.lock(); defer { stateCondition.unlock() }
-    return (wantQuit, paused, lowPowerMode, takenOver, padButtons)
-}
-func waitUntilRunnable() -> (quit: Bool, resumed: Bool) {
-    stateCondition.lock(); defer { stateCondition.unlock() }
-    var waited = false
-    while paused && !wantQuit {
-        waited = true
-        stateCondition.wait()
-    }
-    return (wantQuit, waited)
-}
+let control = ControlState(lowPowerMode: initialLowPowerMode)
 
 // Anchor sidecar ("<movie>.anchors", written by the movie converter): FCEUX
 // savestates force-loaded at fixed movie frames to re-sync playback of movies
@@ -198,8 +146,8 @@ signal(SIGINT, SIG_IGN)
 let signalQueue = DispatchQueue(label: "signals")
 let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: signalQueue)
 let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: signalQueue)
-termSource.setEventHandler { log("SIGTERM"); setQuit() }
-intSource.setEventHandler { log("SIGINT"); setQuit() }
+termSource.setEventHandler { log("SIGTERM"); control.setQuit() }
+intSource.setEventHandler { log("SIGINT"); control.setQuit() }
 termSource.resume()
 intSource.resume()
 
@@ -207,25 +155,33 @@ Thread.detachNewThread {
     while let line = readLine(strippingNewline: true) {
         let command = line.trimmingCharacters(in: .whitespaces)
         switch command {
-        case "quit": log("stdin quit"); setQuit(); return
-        case "pause": log("paused"); setPaused(true)
-        case "resume": log("resumed"); setPaused(false)
-        case "low-power": log("low-power mode"); setLowPowerMode(true)
-        case "normal-power": log("normal-power mode"); setLowPowerMode(false)
-        case "takeover": log("takeover requested"); setTakenOver(true)
-        case "release": log("release requested"); setTakenOver(false)
+        case "quit": log("stdin quit"); control.setQuit(); return
+        case "pause": log("paused"); control.setPaused(true)
+        case "resume": log("resumed"); control.setPaused(false)
+        case "low-power": log("low-power mode"); control.setLowPowerMode(true)
+        case "normal-power": log("normal-power mode"); control.setLowPowerMode(false)
+        case "takeover": log("takeover requested"); control.setTakenOver(true)
+        case "release": log("release requested"); control.setTakenOver(false)
         default:
             // "input <hex>": pad-0 button byte, applied by the emulation
             // loop each tick while taken over. FCEUX calls stay on the
             // emulation thread; this thread only updates shared state.
             if command.hasPrefix("input "),
                let buttons = UInt8(command.dropFirst(6), radix: 16) {
-                setPadButtons(buttons)
+                control.setPadButtons(buttons)
             }
         }
     }
     log("stdin EOF")
-    setQuit()
+    control.setQuit()
+}
+
+var activeQoSPhase: HelperQoSPhase?
+
+func applyQoS(_ phase: HelperQoSPhase) {
+    guard phase != activeQoSPhase else { return }
+    activeQoSPhase = phase
+    _ = pthread_set_qos_class_self_np(phase.qosClass, 0)
 }
 
 // Fast-forward to the requested movie frame: unpaced, render skipped, nothing
@@ -233,9 +189,10 @@ Thread.detachNewThread {
 // early if the movie is shorter than the request. Only the initial playback
 // fast-forwards; a --loop restart goes back to frame 0.
 if moviePath != nil, startFrame > 0 {
+    applyQoS(.fastForward)
     let ffStart = DispatchTime.now()
     var skipped = 0
-    while fceux_movie_frame() < startFrame, fceux_movie_is_playing() != 0, !readState().quit {
+    while fceux_movie_frame() < startFrame, fceux_movie_is_playing() != 0, !control.read().quit {
         applyAnchorIfDue()
         _ = fceux_run_frame(2) // exact emulation, no conversion or publication
         skipped += 1
@@ -247,91 +204,78 @@ if moviePath != nil, startFrame > 0 {
                fceux_movie_is_playing() == 0 ? " (movie ended early)" : ""))
 }
 
-// The paced schedule's start reference is taken here, after any fast-forward,
-// so the loop does not burst-run to "catch up" on the fast-forward time.
-let frameNanos = 1_000_000_000.0 / 60.0988
-var scheduleStart = DispatchTime.now()
-var tick: UInt64 = 0
-var emulatedFrameCount: UInt64 = 0
+applyQoS(.playback)
+
+var pacer = FramePacer()
 var publishedFrameCount: UInt32 = 0
-var lastPpidCheck = scheduleStart
+var lastPpidCheck = DispatchTime.now().uptimeNanoseconds
 var movieEnded = false
 var liveInputActive = false
 var takeoverAudio: TakeoverAudio?
 
-emulation: while true {
-    let permission = waitUntilRunnable()
-    if permission.quit { break emulation }
-    if permission.resumed {
-        // Do not burst-run frames to catch up with time spent paused.
-        scheduleStart = DispatchTime.now()
-        tick = 0
-    }
-
-    // Drift-corrected deadline from the fixed start time, not accumulated sleeps.
-    tick += 1
-    let deadline = scheduleStart.uptimeNanoseconds &+ UInt64(Double(tick) * frameNanos)
-    var now = DispatchTime.now().uptimeNanoseconds
-    while now < deadline {
-        // A direct kernel sleep avoids Foundation timer machinery in every
-        // helper, while the loop still handles an early wake without drift.
-        usleep(useconds_t((deadline - now + 999) / 1_000))
-        now = DispatchTime.now().uptimeNanoseconds
-    }
-
-    if DispatchTime.now().uptimeNanoseconds - lastPpidCheck.uptimeNanoseconds > 1_000_000_000 {
-        lastPpidCheck = DispatchTime.now()
-        if getppid() == 1 { log("orphaned (parent died)"); break emulation }
-    }
-
-    let state = readState()
-    if state.quit { break emulation }
-    if state.paused { continue }
-
-    // Takeover: stop movie playback in place. The core preserves console
-    // state and reads the live joypad from the next frame. All FCEUX calls
-    // happen here, on the emulation thread; stdin only flips the flag.
-    if state.takenOver != liveInputActive {
-        liveInputActive = state.takenOver
-        if liveInputActive {
-            fceux_stop_movie()
-            // The wallpaper is silent; live play gets sound. Rate 0 -> 44100
-            // at runtime is the same path the Qt frontend uses.
-            fceux_set_sound_rate(Int32(TakeoverAudio.sampleRate))
-            takeoverAudio = TakeoverAudio()
-            if takeoverAudio == nil {
-                fceux_set_sound_rate(0)
-                log("audio output unavailable; playing silently")
-            }
-            log("takeover: movie stopped, live input active")
-        } else {
-            fceux_set_joypad(0, 0)
-            fceux_set_sound_rate(0)
-            takeoverAudio?.stop()
-            takeoverAudio = nil
-            log("released" + (moviePath != nil && loopMovie ? ", movie will restart" : ""))
-        }
-    }
-
+// Takeover: stop movie playback in place. The core preserves console
+// state and reads the live joypad from the next frame. All FCEUX calls
+// happen here, on the emulation thread; stdin only flips the flag.
+func syncTakeoverState(_ state: ControlState.Snapshot) {
+    guard state.takenOver != liveInputActive else { return }
+    liveInputActive = state.takenOver
     if liveInputActive {
-        fceux_set_joypad(0, state.pad)
+        applyQoS(.liveInput)
+        fceux_stop_movie()
+        // The wallpaper is silent; live play gets sound. Rate 0 -> 44100
+        // at runtime is the same path the Qt frontend uses.
+        fceux_set_sound_rate(Int32(TakeoverAudio.sampleRate))
+        takeoverAudio = TakeoverAudio()
+        if takeoverAudio == nil {
+            fceux_set_sound_rate(0)
+            log("audio output unavailable; playing silently")
+        }
+        log("takeover: movie stopped, live input active")
+    } else {
+        fceux_set_joypad(0, 0)
+        fceux_set_sound_rate(0)
+        takeoverAudio?.stop()
+        takeoverAudio = nil
+        applyQoS(.playback)
+        log("released" + (moviePath != nil && loopMovie ? ", movie will restart" : ""))
+    }
+}
+
+// Skipped while taken over (stopping the movie is what takeover does);
+// after a release this is also the path that hands the tile back by
+// restarting the looped movie from frame 0.
+func handleMovieEndIfNeeded() {
+    guard let moviePath, !movieEnded, !liveInputActive,
+          fceux_movie_is_playing() == 0 else { return }
+    if loopMovie {
+        if fceux_load_movie(moviePath) != 0, fceux_movie_is_playing() != 0 {
+            log("movie finished, restarting")
+            nextAnchor = 0
+        } else {
+            log("movie finished, restart failed; continuing without input")
+            movieEnded = true
+        }
+    } else {
+        log("movie finished, continuing without input")
+        movieEnded = true
+    }
+}
+
+func runFrame(publish: Bool, pad: UInt8) -> Bool {
+    if liveInputActive {
+        fceux_set_joypad(0, pad)
     } else {
         // Anchors key off the global frame counter, which keeps counting
         // after the movie stops — never apply them while taken over.
         applyAnchorIfDue()
     }
 
-    // Low Power Mode preserves every emulated frame (and therefore TAS and
-    // game timing) but converts and publishes only alternate frames. A
-    // taken-over tile always publishes at full rate for input latency.
-    let shouldPublish = !state.lowPower || liveInputActive
-        || emulatedFrameCount.isMultiple(of: 2)
-    if shouldPublish {
+    if publish {
         let back = 1 - nes_shm_load(&shm.pointee.front)
         guard fceux_run_frame_into(
             nes_shm_pixels(shm, back), Int32(shm.pointee.pitch)) != 0 else {
             log("failed to render into shared frame buffer; exiting")
-            break emulation
+            return false
         }
         nes_shm_store(&shm.pointee.front, back)
         publishedFrameCount &+= 1
@@ -341,7 +285,6 @@ emulation: while true {
     } else {
         _ = fceux_run_frame(2) // exact core frame, no color conversion
     }
-    emulatedFrameCount &+= 1
 
     // Drain this frame's sound into the audio queue's ring; the core's
     // buffer is overwritten by the next emulated frame.
@@ -353,21 +296,55 @@ emulation: while true {
         }
     }
 
-    // Skipped while taken over (stopping the movie is what takeover does);
-    // after a release this is also the path that hands the tile back by
-    // restarting the looped movie from frame 0.
-    if let moviePath, !movieEnded, !liveInputActive, fceux_movie_is_playing() == 0 {
-        if loopMovie {
-            if fceux_load_movie(moviePath) != 0, fceux_movie_is_playing() != 0 {
-                log("movie finished, restarting")
-                nextAnchor = 0
-            } else {
-                log("movie finished, restart failed; continuing without input")
-                movieEnded = true
-            }
-        } else {
-            log("movie finished, continuing without input")
-            movieEnded = true
+    handleMovieEndIfNeeded()
+    return true
+}
+
+emulation: while true {
+    let permission = control.waitUntilRunnable()
+    if permission.quit { break emulation }
+    if permission.resumed {
+        // Do not burst-run frames to catch up with time spent paused.
+        pacer.reset()
+    }
+
+    let preSleepState = control.read()
+    if preSleepState.quit { break emulation }
+    if preSleepState.paused { continue }
+    syncTakeoverState(preSleepState)
+
+    let mode = HelperPacingMode(
+        lowPower: preSleepState.lowPower,
+        liveInputActive: liveInputActive)
+    let deadline = pacer.nextDeadline(
+        now: DispatchTime.now().uptimeNanoseconds, mode: mode)
+    guard control.sleepUntil(deadline, whileVersionIs: preSleepState.version) else {
+        continue
+    }
+    pacer.markWakeCompleted()
+
+    let now = DispatchTime.now().uptimeNanoseconds
+    if now &- lastPpidCheck > 1_000_000_000 {
+        lastPpidCheck = now
+        if getppid() == 1 { log("orphaned (parent died)"); break emulation }
+    }
+
+    let state = control.read()
+    if state.quit { break emulation }
+    if state.paused { continue }
+    syncTakeoverState(state)
+
+    // Low Power Mode preserves every emulated frame (and therefore TAS and
+    // game timing) but converts and publishes only alternate frames. A
+    // taken-over tile always publishes at full rate for input latency.
+    let activeMode = HelperPacingMode(
+        lowPower: state.lowPower,
+        liveInputActive: liveInputActive)
+    let frames = activeMode.framesPerWake
+    for index in 0..<frames {
+        let publish = index == frames - 1
+        if !runFrame(publish: publish, pad: state.pad) {
+            break emulation
         }
     }
 }
