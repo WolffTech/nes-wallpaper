@@ -102,6 +102,24 @@ final class WallpaperControllerLifecycleTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(secondStart), 0.05)
     }
 
+    private func sendBeat(to port: UInt16) {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = port.bigEndian
+        var payload: UInt8 = 1
+        let sent = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                sendto(fd, &payload, 1, 0, sa,
+                       socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(sent, 1)
+    }
+
     func testStartupDoesNotBlockOnSharedMemoryAndPublishesManifestImmediately() throws {
         let script = try writeExecutableScript(
             named: "never-publishes.sh",
@@ -109,11 +127,12 @@ final class WallpaperControllerLifecycleTests: XCTestCase {
 
         let manifestURL = tempDir.appendingPathComponent("manifest.json")
         let tilesDir = tempDir.appendingPathComponent("tiles", isDirectory: true)
+        let listener = try XCTUnwrap(HeartbeatListener(maxAge: 2))
         let bridge = SaverBridge(
             configuration: SaverConfiguration(
                 columns: 3, rows: 2, tileWidth: 256, tileHeight: 240,
                 lowPowerMode: false, shuffleDisplays: false),
-            heartbeat: nil, manifestURL: manifestURL, activityPollInterval: 1)
+            heartbeat: listener, manifestURL: manifestURL, activityPollInterval: 1)
         defer { bridge.shutdown() }
 
         let initStart = Date()
@@ -131,9 +150,24 @@ final class WallpaperControllerLifecycleTests: XCTestCase {
 
         XCTAssertLessThan(initElapsed, 0.5)
 
-        let manifest = try XCTUnwrap(SharedFrames.readManifest(from: manifestURL))
-        XCTAssertEqual(manifest.playbackState, .active)
-        XCTAssertEqual(manifest.tiles.count, 6)
+        let idleManifest = try XCTUnwrap(SharedFrames.readManifest(from: manifestURL))
+        XCTAssertEqual(idleManifest.playbackState, .idle)
+        XCTAssertTrue(idleManifest.tiles.isEmpty)
+        let idleFiles = (try? FileManager.default.contentsOfDirectory(
+            at: tilesDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(idleFiles.isEmpty)
+
+        let active = expectation(description: "saver became active")
+        bridge.onActivityChanged = { isActive in
+            if isActive { active.fulfill() }
+        }
+        sendBeat(to: listener.port)
+        wait(for: [active], timeout: 2)
+        controller.saverActivityChanged()
+
+        let activeManifest = try XCTUnwrap(SharedFrames.readManifest(from: manifestURL))
+        XCTAssertEqual(activeManifest.playbackState, .active)
+        XCTAssertEqual(activeManifest.tiles.count, 6)
 
         let shutdownStart = Date()
         controller.shutdown()
@@ -152,12 +186,20 @@ final class WallpaperControllerLifecycleTests: XCTestCase {
         let romPath = testDataDir.appendingPathComponent("nestest.nes").path
         let manifestURL = tempDir.appendingPathComponent("manifest.json")
         let tilesDir = tempDir.appendingPathComponent("tiles", isDirectory: true)
+        let listener = try XCTUnwrap(HeartbeatListener(maxAge: 5))
         let bridge = SaverBridge(
             configuration: SaverConfiguration(
                 columns: 2, rows: 1, tileWidth: 256, tileHeight: 240,
                 lowPowerMode: false, shuffleDisplays: false),
-            heartbeat: nil, manifestURL: manifestURL, activityPollInterval: 1)
+            heartbeat: listener, manifestURL: manifestURL, activityPollInterval: 1)
         defer { bridge.shutdown() }
+
+        let active = expectation(description: "saver became active")
+        bridge.onActivityChanged = { isActive in
+            if isActive { active.fulfill() }
+        }
+        sendBeat(to: listener.port)
+        wait(for: [active], timeout: 2)
 
         let initStart = Date()
         let controller = try WallpaperController(
@@ -189,6 +231,9 @@ final class WallpaperControllerLifecycleTests: XCTestCase {
 
         let cleared = try XCTUnwrap(SharedFrames.readManifest(from: manifestURL))
         XCTAssertTrue(cleared.tiles.isEmpty)
+        let remainingFiles = (try? FileManager.default.contentsOfDirectory(
+            at: tilesDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(remainingFiles.isEmpty)
     }
 
     func testOpenSharedMemoryRejectsMismatchedFrameSize() throws {

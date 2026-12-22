@@ -43,6 +43,8 @@ public final class NESWallpaperSaverView: ScreenSaverView {
     /// display sleep — so a lingering instance can't pin the emulators
     /// awake, and they pause seconds after frames stop being consumed.
     private var lastAnimatedAt = Date.distantPast
+    private var sentInitialBeat = false
+    private var manifestRetryWork: DispatchWorkItem?
 
     public override init?(frame: NSRect, isPreview: Bool) {
         super.init(frame: frame, isPreview: isPreview)
@@ -72,6 +74,9 @@ public final class NESWallpaperSaverView: ScreenSaverView {
 
     public override func startAnimation() {
         super.startAnimation()
+        sentInitialBeat = false
+        manifestRetryWork?.cancel()
+        manifestRetryWork = nil
         reloadManifest()
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.pollTick()
@@ -83,6 +88,9 @@ public final class NESWallpaperSaverView: ScreenSaverView {
 
     public override func stopAnimation() {
         super.stopAnimation()
+        sentInitialBeat = false
+        manifestRetryWork?.cancel()
+        manifestRetryWork = nil
         pollTimer?.invalidate()
         pollTimer = nil
         if beatSocket >= 0 {
@@ -98,7 +106,29 @@ public final class NESWallpaperSaverView: ScreenSaverView {
 
     public override func animateOneFrame() {
         lastAnimatedAt = Date()
+        if !sentInitialBeat, beatPort != 0 {
+            sentInitialBeat = true
+            sendBeat()
+            scheduleFastManifestReload(remainingAttempts: 10)
+        }
         if let renderer { renderer.draw(tiles: tiles, range: 0..<tiles.count) }
+    }
+
+    private func scheduleFastManifestReload(remainingAttempts: Int) {
+        manifestRetryWork?.cancel()
+        manifestRetryWork = nil
+        guard remainingAttempts > 0, isAnimating else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isAnimating else { return }
+            self.reloadManifest()
+            let needsMore = self.tiles.isEmpty
+                || self.tiles.contains(where: { !($0 is MappedTile) })
+            if needsMore {
+                self.scheduleFastManifestReload(remainingAttempts: remainingAttempts - 1)
+            }
+        }
+        manifestRetryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
     }
 
     // MARK: - Heartbeat
