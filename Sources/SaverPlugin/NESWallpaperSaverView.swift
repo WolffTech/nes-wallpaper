@@ -46,14 +46,26 @@ public final class NESWallpaperSaverView: ScreenSaverView {
 
     public override init?(frame: NSRect, isPreview: Bool) {
         super.init(frame: frame, isPreview: isPreview)
-        animationTimeInterval = 1.0 / 60.0
+        animationTimeInterval = Self.animationInterval(lowPowerMode: false)
         setupStatusLabel()
     }
 
     public required init?(coder: NSCoder) {
         super.init(coder: coder)
-        animationTimeInterval = 1.0 / 60.0
+        animationTimeInterval = Self.animationInterval(lowPowerMode: false)
         setupStatusLabel()
+    }
+
+    static func animationInterval(lowPowerMode: Bool) -> TimeInterval {
+        lowPowerMode ? (1.0 / 30.0) : (1.0 / 60.0)
+    }
+
+    @discardableResult
+    func applyLowPowerCadence(_ lowPowerMode: Bool) -> Bool {
+        let interval = Self.animationInterval(lowPowerMode: lowPowerMode)
+        guard animationTimeInterval != interval else { return false }
+        animationTimeInterval = interval
+        return true
     }
 
     // MARK: - Lifecycle
@@ -132,6 +144,8 @@ public final class NESWallpaperSaverView: ScreenSaverView {
             return
         }
         beatPort = UInt16(clamping: manifest.heartbeatPort)
+        let lowPower = manifest.lowPowerMode ?? false
+        applyLowPowerCadence(lowPower)
 
         if manifest.tiles.isEmpty {
             tearDownRenderer()
@@ -149,7 +163,7 @@ public final class NESWallpaperSaverView: ScreenSaverView {
             rebuildRenderer(manifest: manifest)
         }
         guard let renderer else { return }
-        metalView?.lowPowerMode = manifest.lowPowerMode ?? false
+        metalView?.lowPowerMode = lowPower
 
         // Like the wallpaper, the main display keeps the grid order; other
         // displays shuffle. Instances can't see each other's layouts, so a
