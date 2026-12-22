@@ -38,6 +38,7 @@ let package = Package(
                 .unsafeFlags([
                     "-Wno-everything",
                 ]),
+                .unsafeFlags(["-O3"], .when(configuration: .release)),
             ],
             cxxSettings: [
                 .headerSearchPath("fceux"),
@@ -46,6 +47,7 @@ let package = Package(
                 .unsafeFlags([
                     "-Wno-everything",
                 ]),
+                .unsafeFlags(["-O3"], .when(configuration: .release)),
             ],
             linkerSettings: [
                 .linkedLibrary("z"),
@@ -80,7 +82,7 @@ let package = Package(
         .executableTarget(
             name: "nes-wallpaper",
             dependencies: [
-                "NESWallpaperCore", "CShm", "CFCEUX",
+                "NESWallpaperCore", "CShm",
                 .product(name: "Sparkle", package: "Sparkle"),
             ],
             path: "Sources/WallpaperApp"
