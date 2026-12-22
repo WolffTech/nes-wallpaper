@@ -58,6 +58,98 @@ final class SharedFramesTests: XCTestCase {
         XCTAssertNil(SharedFrames.readManifest(from: url))
     }
 
+    func testManifestReaderCachesUnchangedFileAndReloadsOnAtomicUpdate() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("manifest.reader.\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        var decodeCount = 0
+        let reader = SharedFrames.ManifestReader(url: url) { target in
+            decodeCount += 1
+            return SharedFrames.readManifest(from: target)
+        }
+
+        let first = SharedFrames.Manifest(
+            pid: 4242, columns: 2, rows: 2, tileWidth: 256, tileHeight: 240,
+            heartbeatPort: 50000, playbackState: .active, tiles: ["/a.frame"])
+        try SharedFrames.write(first, to: url)
+
+        XCTAssertEqual(reader.read(), first)
+        XCTAssertEqual(reader.read(), first)
+        XCTAssertEqual(decodeCount, 1)
+
+        let second = SharedFrames.Manifest(
+            pid: 4242, columns: 2, rows: 2, tileWidth: 256, tileHeight: 240,
+            heartbeatPort: 50000, playbackState: .active, tiles: ["/b.frame"])
+        try SharedFrames.write(second, to: url)
+
+        XCTAssertEqual(reader.read(), second)
+        XCTAssertEqual(reader.read(), second)
+        XCTAssertEqual(decodeCount, 2)
+    }
+
+    func testManifestReaderHandlesMissingRemovedAndRecreatedFile() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("manifest.lifecycle.\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        var decodeCount = 0
+        let reader = SharedFrames.ManifestReader(url: url) { target in
+            decodeCount += 1
+            return SharedFrames.readManifest(from: target)
+        }
+
+        XCTAssertNil(reader.read())
+        XCTAssertEqual(decodeCount, 0)
+
+        let manifest = SharedFrames.Manifest(
+            pid: 4242, columns: 1, rows: 1, tileWidth: 256, tileHeight: 240,
+            heartbeatPort: 50000, tiles: ["/a.frame"])
+        try SharedFrames.write(manifest, to: url)
+        XCTAssertEqual(reader.read(), manifest)
+        XCTAssertEqual(decodeCount, 1)
+
+        try FileManager.default.removeItem(at: url)
+        XCTAssertNil(reader.read())
+        XCTAssertEqual(decodeCount, 1)
+
+        try SharedFrames.write(manifest, to: url)
+        XCTAssertEqual(reader.read(), manifest)
+        XCTAssertEqual(decodeCount, 2)
+    }
+
+    func testManifestReaderDetectsInPlaceModification() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("manifest.inplace.\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        var decodeCount = 0
+        let reader = SharedFrames.ManifestReader(url: url) { target in
+            decodeCount += 1
+            return SharedFrames.readManifest(from: target)
+        }
+
+        let first = SharedFrames.Manifest(
+            pid: 4242, columns: 1, rows: 1, tileWidth: 256, tileHeight: 240,
+            heartbeatPort: 50000, tiles: ["/a.frame"])
+        try SharedFrames.write(first, to: url)
+        XCTAssertEqual(reader.read(), first)
+        XCTAssertEqual(decodeCount, 1)
+
+        let second = SharedFrames.Manifest(
+            pid: 4242, columns: 1, rows: 1, tileWidth: 256, tileHeight: 240,
+            heartbeatPort: 50000, tiles: ["/a.frame", "/b.frame"])
+        let encoded = try JSONEncoder().encode(second)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: encoded)
+        try handle.synchronize()
+
+        XCTAssertEqual(reader.read(), second)
+        XCTAssertEqual(decodeCount, 2)
+    }
+
     /// End-to-end over real loopback UDP: a datagram to the advertised port
     /// flips saverActive, and it decays after maxAge with no further beats.
     func testHeartbeatListenerReceivesBeats() {

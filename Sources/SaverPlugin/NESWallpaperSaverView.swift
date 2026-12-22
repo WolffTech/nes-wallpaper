@@ -31,6 +31,7 @@ public final class NESWallpaperSaverView: ScreenSaverView {
     private var layoutShuffled = false
     /// Heartbeat + manifest polling; runs only between start/stopAnimation.
     private var pollTimer: Timer?
+    private let manifestReader = SharedFrames.ManifestReader()
     private let statusLabel = NSTextField(labelWithString: "")
     /// Heartbeat transport: loopback UDP to the port from the manifest.
     /// (The app cannot read files we write — our container is TCC-protected
@@ -121,7 +122,7 @@ public final class NESWallpaperSaverView: ScreenSaverView {
     // MARK: - Manifest / tile mapping
 
     private func reloadManifest() {
-        guard let manifest = SharedFrames.readManifest(),
+        guard let manifest = manifestReader.read(),
               kill(manifest.pid, 0) == 0 || errno != ESRCH else {
             // No wallpaper app behind the manifest (not running, or it
             // crashed and left a stale file): show why the screen is empty.
