@@ -20,6 +20,8 @@ extern uint8 *XBackBuf;
 extern uint8 *XDBuf;
 extern uint8 *XDBackBuf;
 extern xfbuf_t *XFBuf;
+extern bool XBufHasGuiOverlay;
+extern bool XBackBufValid;
 
 extern int ClipSidesOffset;
 

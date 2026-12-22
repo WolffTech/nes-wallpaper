@@ -230,4 +230,56 @@ final class FCEUXOutputTests: XCTestCase {
         XCTAssertNotEqual(idle, started,
                           "live joypad must drive the game after fceux_stop_movie")
     }
+
+    func testHalfHeightNTSCMatchesDoubledRowsAcrossPresets() throws {
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fceux-ntsc-tests.\(getpid())", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        XCTAssertNotEqual(fceux_init(support.path), 0)
+        let rom = testDataDirectory.appendingPathComponent("nestest.nes")
+        let movie = testDataDirectory.appendingPathComponent("nestest.fm2")
+        XCTAssertNotEqual(fceux_load_game(rom.path), 0)
+        defer { fceux_close_game() }
+        XCTAssertNotEqual(fceux_load_movie(movie.path), 0)
+
+        let startState = try saveState()
+        for _ in 0..<198 { _ = fceux_run_frame(2) }
+        let noOverlayState = try saveState()
+
+        for preset: Int32 in 0...3 {
+            for state in [startState, noOverlayState] {
+                loadState(state)
+                XCTAssertNotEqual(fceux_set_video_filter(3, preset), 0)
+                XCTAssertEqual(fceux_frame_width(), 602)
+                XCTAssertEqual(fceux_frame_height(), 480)
+                let doubledPitch = 602 * 4
+                var doubled = Data(count: doubledPitch * 480)
+                XCTAssertEqual(doubled.withUnsafeMutableBytes { bytes in
+                    fceux_run_frame_into(
+                        bytes.bindMemory(to: UInt8.self).baseAddress, Int32(doubledPitch))
+                }, 1)
+
+                loadState(state)
+                XCTAssertNotEqual(fceux_set_ntsc_filter(preset, 0), 0)
+                XCTAssertEqual(fceux_frame_width(), 602)
+                XCTAssertEqual(fceux_frame_height(), 240)
+                var compact = Data(count: doubledPitch * 240)
+                XCTAssertEqual(compact.withUnsafeMutableBytes { bytes in
+                    fceux_run_frame_into(
+                        bytes.bindMemory(to: UInt8.self).baseAddress, Int32(doubledPitch))
+                }, 1)
+
+                for y in 0..<240 {
+                    let compactRow = compact[(y * doubledPitch)..<((y + 1) * doubledPitch)]
+                    let evenRow = doubled[(2 * y * doubledPitch)..<((2 * y + 1) * doubledPitch)]
+                    let oddRow = doubled[((2 * y + 1) * doubledPitch)..<((2 * y + 2) * doubledPitch)]
+                    XCTAssertEqual(compactRow, evenRow, "preset \(preset) row \(y) even mismatch")
+                    XCTAssertEqual(compactRow, oddRow, "preset \(preset) row \(y) odd mismatch")
+                }
+            }
+        }
+    }
 }

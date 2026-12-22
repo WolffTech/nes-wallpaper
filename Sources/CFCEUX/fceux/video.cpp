@@ -66,6 +66,8 @@ u8 *XBuf=NULL; //used for current display
 u8 *XBackBuf=NULL; //ppu output is stashed here before drawing happens
 u8 *XDBuf=NULL; //corresponding to XBuf but with deemph bits
 u8 *XDBackBuf=NULL; //corresponding to XBackBuf but with deemph bits
+bool XBufHasGuiOverlay = false;
+bool XBackBufValid = false;
 int ClipSidesOffset=0;	//Used to move displayed messages when Clips left and right sides is checked
 static u8 *xbsave=NULL;
 
@@ -96,6 +98,12 @@ static void routeGuiMessage(bool isMovieMsg)
 //for input display
 extern int input_display;
 extern uint32 cur_input_display;
+extern int frame_display;
+extern int rerecord_display;
+extern bool lagCounterDisplay;
+extern bool FCEU_HasStateOverlay(void);
+extern bool FCEU_HasNTSCControlOverlay(void);
+extern bool Show_FPS;
 
 bool oldInputDisplay = false;
 
@@ -153,6 +161,8 @@ int FCEU_InitVirtualVideo(void)
 	memset(XBackBuf,128,256*256);
 	memset(XDBuf,0,256*256);
 	memset(XDBackBuf,0,256*256);
+	XBufHasGuiOverlay = false;
+	XBackBufValid = true;
 
 	return 1;
 }
@@ -231,6 +241,7 @@ void FCEU_PutImage(void)
 	}
 	if(GameInfo->type==GIT_NSF)
 	{
+		XBufHasGuiOverlay = true;
 		DrawNSF(XBuf);
 
 #ifdef _S9XLUA_H
@@ -246,9 +257,39 @@ void FCEU_PutImage(void)
 	}
 	else
 	{
+		const bool hasOverlay =
+			guiMessage.howlong != 0 ||
+			subtitleMessage.howlong != 0 ||
+			dosnapsave != 0 ||
+			FCEUI_AviIsRecording() ||
+			GameInfo->type == GIT_VSUNI ||
+			FCEU_HasStateOverlay() ||
+			frame_display != 0 ||
+			(rerecord_display != 0 && FCEUMOV_Mode(MOVIEMODE_PLAY | MOVIEMODE_RECORD | MOVIEMODE_FINISHED | MOVIEMODE_TASEDITOR)) ||
+			lagCounterDisplay ||
+			FCEU_HasNTSCControlOverlay() ||
+			FCEUD_ShowStatusIcon() != 0 ||
+			(EmulationPaused & EMULATIONPAUSED_TIMER) != 0 ||
+			Show_FPS ||
+			FCEUD_ShouldDrawInputAids() ||
+			input_display != 0;
+
+		if (!hasOverlay)
+		{
+			XBufHasGuiOverlay = false;
+			if (!FCEUI_EmulationPaused())
+				XBackBufValid = false;
+			return;
+		}
+
+		XBufHasGuiOverlay = true;
+
 		//Save backbuffer before overlay stuff is written.
 		if(!FCEUI_EmulationPaused())
+		{
 			memcpy(XBackBuf, XBuf, 256*256);
+			XBackBufValid = true;
+		}
 
 		//Some messages need to be displayed before the avi is dumped
 		DrawMessage(true);
@@ -521,7 +562,7 @@ uint32 GetScreenPixel(int x, int y, bool usebackup) {
 		return -1;
 
 	if (usebackup)
-		FCEUD_GetPalette(XBackBuf[(y*256)+x],&r,&g,&b);
+		FCEUD_GetPalette((XBackBufValid ? XBackBuf : XBuf)[(y*256)+x],&r,&g,&b);
 	else
 		FCEUD_GetPalette(XBuf[(y*256)+x],&r,&g,&b);
 
@@ -535,7 +576,7 @@ int GetScreenPixelPalette(int x, int y, bool usebackup) {
 		return -1;
 
 	if (usebackup)
-		return XBackBuf[(y*256)+x] & 0x3f;
+		return (XBackBufValid ? XBackBuf : XBuf)[(y*256)+x] & 0x3f;
 	else
 		return XBuf[(y*256)+x] & 0x3f;
 
