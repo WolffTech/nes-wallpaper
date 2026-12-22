@@ -26,17 +26,42 @@ final class TASBrowserModel: ObservableObject {
     }
 
     @Published private(set) var catalogState: CatalogState = .idle
-    @Published private(set) var publications: [TASPublication] = []
+    @Published private(set) var publications: [TASPublication] = [] {
+        didSet { updateFiltered() }
+    }
+    private(set) var filtered: [TASPublication] = []
     @Published private(set) var rowStates: [Int: RowState] = [:]
     @Published private(set) var moviesDirSet = false
-    @Published var searchText = ""
+    @Published var searchText = "" {
+        didSet {
+            guard searchText != oldValue else { return }
+            updateFiltered()
+        }
+    }
 
     private let client = TASVideosClient()
     private let installer = MovieInstaller()
-    private let store = TASCatalogStore(directory: TASCatalogStore.defaultDirectory())
+    private let store: TASCatalogStore
+    private let matches: (TASPublication, String) -> Bool
 
-    var filtered: [TASPublication] {
-        publications.filter { TASPublication.matches($0, search: searchText) }
+    init(store: TASCatalogStore = TASCatalogStore(directory: TASCatalogStore.defaultDirectory()),
+         publications: [TASPublication] = [],
+         searchText: String = "",
+         matches: @escaping (TASPublication, String) -> Bool = TASPublication.matches) {
+        self.store = store
+        self.publications = publications
+        self.searchText = searchText
+        self.matches = matches
+        updateFiltered()
+    }
+
+    private func updateFiltered() {
+        let trimmed = searchText.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            filtered = publications
+        } else {
+            filtered = publications.filter { matches($0, trimmed) }
+        }
     }
 
     func rowState(for publication: TASPublication) -> RowState {
