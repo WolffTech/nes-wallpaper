@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Nick Wolff <nick@wolff.tech>
 // SPDX-License-Identifier: GPL-2.0-only
 
+import CFCEUX
+import CShm
 import Foundation
 import XCTest
 @testable import NESWallpaperCore
@@ -135,5 +137,164 @@ final class HelperTakeoverTests: XCTestCase {
         tile.endTakeover()
         XCTAssertTrue(waitUntil(timeout: 3) { tile.moviePlaying },
                       "release in low power mode did not restart movie")
+    }
+
+    func testFastForwardJumpsToNearestAnchor() throws {
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: helperURL.path),
+            "nes-helper not built next to the test bundle")
+
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nes-anchor-jump.\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let romURL = testDataDirectory.appendingPathComponent("nestest.nes")
+        let movieURL = workDir.appendingPathComponent("nestest.fm2")
+        try FileManager.default.copyItem(
+            at: testDataDirectory.appendingPathComponent("nestest.fm2"),
+            to: movieURL)
+
+        let states = try recordSavestates(
+            rom: romURL, movie: movieURL, atFrames: [60, 150], supportDir: workDir)
+        try writeAnchorsFile(
+            at: URL(fileURLWithPath: movieURL.path + ".anchors"),
+            entries: [(60, states[0]), (150, states[1])])
+
+        let result = try runHelperFastForward(
+            rom: romURL, movie: movieURL, startFrame: 170, workDir: workDir)
+
+        XCTAssertTrue(result.moviePlaying)
+        XCTAssertGreaterThanOrEqual(result.movieFrame, 170)
+        XCTAssertTrue(
+            result.stderr.contains("fast-forwarded 20 frames (from anchor at frame 150)"),
+            "unexpected helper log: \(result.stderr)")
+    }
+
+    func testFastForwardFallsBackGracefullyOnCorruptAnchor() throws {
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: helperURL.path),
+            "nes-helper not built next to the test bundle")
+
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nes-anchor-fallback.\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let romURL = testDataDirectory.appendingPathComponent("nestest.nes")
+        let movieURL = workDir.appendingPathComponent("nestest.fm2")
+        try FileManager.default.copyItem(
+            at: testDataDirectory.appendingPathComponent("nestest.fm2"),
+            to: movieURL)
+
+        try writeAnchorsFile(
+            at: URL(fileURLWithPath: movieURL.path + ".anchors"),
+            entries: [(100, Data("not-a-valid-savestate".utf8))])
+
+        let result = try runHelperFastForward(
+            rom: romURL, movie: movieURL, startFrame: 120, workDir: workDir)
+
+        XCTAssertTrue(result.moviePlaying)
+        XCTAssertGreaterThanOrEqual(result.movieFrame, 120)
+        XCTAssertTrue(
+            result.stderr.contains("falling back to frame 0"),
+            "expected fallback log, got: \(result.stderr)")
+        XCTAssertTrue(
+            result.stderr.contains("fast-forwarded 120 frames to movie frame 120"),
+            "expected full fast-forward after fallback, got: \(result.stderr)")
+    }
+
+    private func recordSavestates(
+        rom: URL, movie: URL, atFrames targets: [Int], supportDir: URL
+    ) throws -> [Data] {
+        let fceuxDir = supportDir.appendingPathComponent("fceux", isDirectory: true)
+        try FileManager.default.createDirectory(at: fceuxDir, withIntermediateDirectories: true)
+        XCTAssertNotEqual(fceux_init(fceuxDir.path), 0)
+        XCTAssertNotEqual(fceux_load_game(rom.path), 0)
+        defer { fceux_close_game() }
+        XCTAssertNotEqual(fceux_load_movie(movie.path), 0)
+
+        var results: [Data] = []
+        for target in targets {
+            while Int(fceux_movie_frame()) < target {
+                _ = fceux_run_frame(2)
+            }
+            XCTAssertEqual(Int(fceux_movie_frame()), target)
+            let size = Int(fceux_state_save(nil, 0))
+            XCTAssertGreaterThan(size, 0)
+            var blob = Data(count: size)
+            let written = blob.withUnsafeMutableBytes { raw in
+                fceux_state_save(raw.bindMemory(to: UInt8.self).baseAddress, size)
+            }
+            XCTAssertEqual(Int(written), size)
+            results.append(blob)
+        }
+        return results
+    }
+
+    private func writeAnchorsFile(at url: URL, entries: [(Int, Data)]) throws {
+        var data = Data("NWAN".utf8)
+        func appendU32(_ value: Int) {
+            var le = UInt32(value).littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        appendU32(1)
+        appendU32(entries.count)
+        for (frame, blob) in entries {
+            appendU32(frame)
+            appendU32(blob.count)
+            data.append(blob)
+        }
+        try data.write(to: url)
+    }
+
+    private func runHelperFastForward(
+        rom: URL, movie: URL, startFrame: Int, workDir: URL
+    ) throws -> (moviePlaying: Bool, movieFrame: UInt32, stderr: String) {
+        let shmPath = workDir.appendingPathComponent("helper.frame").path
+        defer { unlink(shmPath) }
+
+        let stdinPipe = Pipe()
+        let stderrPipe = Pipe()
+        let process = Process()
+        process.executableURL = helperURL
+        process.arguments = [
+            "--shm", shmPath,
+            "--rom", rom.path,
+            "--movie", movie.path,
+            "--start-frame", String(startFrame),
+            "--loop",
+        ]
+        process.standardInput = stdinPipe
+        process.standardError = stderrPipe
+        try process.run()
+
+        var shm: UnsafeMutablePointer<nes_shm_t>?
+        let opened = waitUntil(timeout: 10) {
+            if let mapped = nes_shm_open(shmPath) {
+                shm = mapped
+                return true
+            }
+            return !process.isRunning
+        }
+        XCTAssertTrue(opened)
+        let mapped = try XCTUnwrap(shm)
+        defer { nes_shm_close(mapped, shmPath, 0) }
+
+        let published = waitUntil(timeout: 10) {
+            nes_shm_load(&mapped.pointee.frame_count) > 0 || !process.isRunning
+        }
+        XCTAssertTrue(published)
+
+        let moviePlaying = nes_shm_load(&mapped.pointee.movie_playing) != 0
+        let movieFrame = nes_shm_load(&mapped.pointee.movie_frame)
+
+        try? stdinPipe.fileHandleForWriting.close()
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
+
+        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        let stderrText = String(decoding: stderrData, as: UTF8.self)
+        return (moviePlaying, movieFrame, stderrText)
     }
 }

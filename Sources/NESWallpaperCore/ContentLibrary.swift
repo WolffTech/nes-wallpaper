@@ -25,6 +25,8 @@ public final class ContentLibrary {
     /// are excluded entirely, same as for matching.
     public private(set) var romsWithoutMovies: [URL] = []
 
+    public static let maxUnanchoredStartFrame = 18_000
+
     public init(romsDir: URL, moviesDir: URL) {
         let romURLs = Self.files(in: romsDir, extension: "nes")
         let movieURLs = Self.files(in: moviesDir, extension: "fm2")
@@ -69,9 +71,8 @@ public final class ContentLibrary {
     /// no matching movie. Every movie for an excluded ROM is removed from the
     /// candidate pool, so alternate runs of the same game cannot bypass the
     /// exclusion. With randomizedStart, matched picks start at a random point
-    /// in the first 70% of the movie, which the helper reaches by emulating
-    /// every frame from power-on (seconds of black tile for a long movie) —
-    /// only affordable when something else stays on screen meanwhile.
+    /// in the first 70% of the movie (capped for anchor-less movies so
+    /// fast-forward stays within the rotation timeout).
     /// Without it, and for movie-less picks, playback starts at power-on.
     public func randomTileSpec(includeROMsWithoutMovies: Bool,
                                excludingROMs: Set<String> = [],
@@ -87,7 +88,16 @@ public final class ContentLibrary {
             return TileSpec(rom: eligibleROMs[index - eligibleMatches.count].path, movie: nil)
         }
         let match = eligibleMatches[index]
-        let maxStart = randomizedStart ? Int(Double(match.frameCount) * 0.7) : 0
+        let percentCap = Int(Double(match.frameCount) * 0.7)
+        let hasAnchors = FileManager.default.fileExists(atPath: match.movieURL.path + ".anchors")
+        let maxStart: Int
+        if !randomizedStart {
+            maxStart = 0
+        } else if hasAnchors {
+            maxStart = percentCap
+        } else {
+            maxStart = min(percentCap, Self.maxUnanchoredStartFrame)
+        }
         return TileSpec(
             rom: match.romURL.path,
             movie: match.movieURL.path,

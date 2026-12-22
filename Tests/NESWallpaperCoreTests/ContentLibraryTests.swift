@@ -375,4 +375,41 @@ final class ContentLibraryTests: XCTestCase {
         XCTAssertGreaterThan(match.frameCount, 0)
         XCTAssertTrue(library.unmatched.isEmpty)
     }
+
+    func testRandomizedStartCapsLongUnanchoredMovie() throws {
+        let rom = try writeROM(named: "long.nes", seed: 41)
+        _ = try writeFM2(
+            named: "long.fm2",
+            checksumLine: Self.base64Line(rom.checksum),
+            frames: 50_000)
+
+        let library = ContentLibrary(romsDir: romsDir, moviesDir: moviesDir)
+        for _ in 0..<40 {
+            let spec = try XCTUnwrap(library.randomTileSpec(
+                includeROMsWithoutMovies: false, randomizedStart: true))
+            XCTAssertGreaterThanOrEqual(spec.startFrame, 0)
+            XCTAssertLessThanOrEqual(spec.startFrame, ContentLibrary.maxUnanchoredStartFrame)
+        }
+    }
+
+    func testRandomizedStartAllowsFullRangeForAnchoredMovie() throws {
+        let rom = try writeROM(named: "anchored.nes", seed: 42)
+        let movie = try writeFM2(
+            named: "anchored.fm2",
+            checksumLine: Self.base64Line(rom.checksum),
+            frames: 100_000)
+        try Data("NWAN".utf8).write(to: URL(fileURLWithPath: movie.path + ".anchors"))
+
+        let library = ContentLibrary(romsDir: romsDir, moviesDir: moviesDir)
+        var sawBeyondUnanchoredCap = false
+        for _ in 0..<100 {
+            let spec = try XCTUnwrap(library.randomTileSpec(
+                includeROMsWithoutMovies: false, randomizedStart: true))
+            XCTAssertLessThanOrEqual(spec.startFrame, 70_000)
+            if spec.startFrame > ContentLibrary.maxUnanchoredStartFrame {
+                sawBeyondUnanchoredCap = true
+            }
+        }
+        XCTAssertTrue(sawBeyondUnanchoredCap)
+    }
 }
