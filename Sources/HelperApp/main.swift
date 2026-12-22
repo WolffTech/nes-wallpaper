@@ -191,6 +191,27 @@ func applyQoS(_ phase: HelperQoSPhase) {
 if moviePath != nil, startFrame > 0 {
     applyQoS(.fastForward)
     let ffStart = DispatchTime.now()
+    var jumpedAnchorFrame: Int?
+    if let anchors,
+       let anchorIndex = anchors.frames.lastIndex(where: { $0 > 0 && $0 <= startFrame }) {
+        let beforeFrame = Int(fceux_movie_frame())
+        let blob = anchors.blobs[anchorIndex]
+        let ok: Int32 = blob.isEmpty ? 0 : blob.withUnsafeBytes { raw in
+            fceux_state_load(raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
+        }
+        let loadedFrame = Int(fceux_movie_frame())
+        if ok != 0, loadedFrame > beforeFrame, loadedFrame <= startFrame,
+           fceux_movie_is_playing() != 0 {
+            nextAnchor = anchorIndex + 1
+            jumpedAnchorFrame = loadedFrame
+        } else {
+            log("anchor jump to frame \(anchors.frames[anchorIndex]) failed; falling back to frame 0")
+            if let moviePath {
+                _ = fceux_load_movie(moviePath)
+            }
+            nextAnchor = 0
+        }
+    }
     var skipped = 0
     while fceux_movie_frame() < startFrame, fceux_movie_is_playing() != 0, !control.read().quit {
         applyAnchorIfDue()
@@ -199,8 +220,9 @@ if moviePath != nil, startFrame > 0 {
     }
     let seconds = Double(DispatchTime.now().uptimeNanoseconds &- ffStart.uptimeNanoseconds)
         / 1_000_000_000.0
-    log(String(format: "fast-forwarded %d frames to movie frame %d in %.2fs%@",
-               skipped, fceux_movie_frame(), seconds,
+    let anchorNote = jumpedAnchorFrame.map { " (from anchor at frame \($0))" } ?? ""
+    log(String(format: "fast-forwarded %d frames%@ to movie frame %d in %.2fs%@",
+               skipped, anchorNote, fceux_movie_frame(), seconds,
                fceux_movie_is_playing() == 0 ? " (movie ended early)" : ""))
 }
 

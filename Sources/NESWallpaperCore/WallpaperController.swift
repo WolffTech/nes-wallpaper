@@ -94,6 +94,7 @@ public final class WallpaperController {
     private let rows: Int
     private let filter: VideoFilter
     private let helper: URL
+    private let tilesDirectory: URL
     private let tileSource: TileSelectionPolicy.Source
     private var slots: [ScreenSlot] = []
     private var tiles: [TileProcess] = []
@@ -106,6 +107,8 @@ public final class WallpaperController {
     private var rotationIndex = 0 // next tile to rotate, round-robin
     private var rotationInProgress = false
     private var shmCounter = 0    // fresh shm name for every spawned helper
+    private let startupQueue = DispatchQueue(
+        label: "tile-startup", qos: .userInitiated, attributes: .concurrent)
     private let rotationQueue = DispatchQueue(label: "tile-rotation")
     private var observer: NSObjectProtocol?
     private var pauseObservers: [NSObjectProtocol] = []
@@ -196,12 +199,33 @@ public final class WallpaperController {
     /// With rotationInterval set, one tile is replaced every
     /// rotationInterval / tileCount seconds, round-robin, so tiles change on
     /// a stagger rather than all at once.
-    public init(tileSource: @escaping (Set<String>, TileSelectionOccasion) -> TileSpec?,
-                rotationInterval: TimeInterval?,
-                columns: Int, rows: Int, filter: VideoFilter = .none,
-                lowPowerMode: Bool = false,
-                desktopPresentationEnabled: Bool = true,
-                saverBridge: SaverBridge? = nil) throws {
+    public convenience init(
+        tileSource: @escaping (Set<String>, TileSelectionOccasion) -> TileSpec?,
+        rotationInterval: TimeInterval?,
+        columns: Int, rows: Int, filter: VideoFilter = .none,
+        lowPowerMode: Bool = false,
+        desktopPresentationEnabled: Bool = true,
+        saverBridge: SaverBridge? = nil
+    ) throws {
+        try self.init(
+            tileSource: tileSource,
+            rotationInterval: rotationInterval,
+            columns: columns, rows: rows, filter: filter,
+            lowPowerMode: lowPowerMode,
+            desktopPresentationEnabled: desktopPresentationEnabled,
+            saverBridge: saverBridge,
+            helperURL: nil,
+            tilesDirectory: nil)
+    }
+
+    init(tileSource: @escaping (Set<String>, TileSelectionOccasion) -> TileSpec?,
+         rotationInterval: TimeInterval?,
+         columns: Int, rows: Int, filter: VideoFilter = .none,
+         lowPowerMode: Bool = false,
+         desktopPresentationEnabled: Bool = true,
+         saverBridge: SaverBridge? = nil,
+         helperURL: URL?,
+         tilesDirectory: URL?) throws {
         guard columns > 0, rows > 0 else {
             throw WallpaperError("need at least one rom and a positive grid")
         }
@@ -227,15 +251,18 @@ public final class WallpaperController {
             self.ownsSaverBridge = true
         }
 
-        helper = try Self.findHelper()
-        try SharedFrames.prepareTilesDirectory()
+        helper = try helperURL ?? Self.findHelper()
+        let resolvedTilesDir = tilesDirectory ?? SharedFrames.tilesDirectory
+        self.tilesDirectory = resolvedTilesDir
+        try SharedFrames.prepareTilesDirectory(at: resolvedTilesDir)
         if self.saverBridge.heartbeatPort == 0 {
             Self.log("failed to bind heartbeat socket; screensaver will show frozen frames")
         }
 
-        // One grid of helpers total, shared by every display. Spawn them all
-        // first, then open their segments: startup (ROM load, shm create)
-        // overlaps across processes.
+        // One grid of helpers total, shared by every display. Spawn them all,
+        // then attach their shared-memory segments concurrently off the main
+        // thread so startup stays responsive and each tile appears as soon as
+        // its helper publishes.
         for _ in 0..<(columns * rows) {
             // Fill without replacement while possible. A grid larger than
             // the playable library necessarily falls back to duplicates.
@@ -248,16 +275,7 @@ public final class WallpaperController {
         }
 
         for tile in tiles {
-            guard tile.openSharedMemory() else {
-                Self.log("helper for \(tile.shmName) never published; tile stays black")
-                tile.terminate()
-                continue
-            }
-            if let size = tile.frameSize, size != filter.outputSize {
-                Self.log("helper for \(tile.shmName) publishes \(size) but filter "
-                    + "\(filter.rawValue) expects \(filter.outputSize); tile stays black")
-                tile.terminate()
-            }
+            attachStartupTile(tile)
         }
 
         writeManifest()
@@ -606,7 +624,7 @@ public final class WallpaperController {
         pauseObservers.removeAll()
         saverBridge.clearTiles()
         if ownsSaverBridge { saverBridge.shutdown() }
-        for tile in tiles { tile.terminate() }
+        TileProcess.terminateAll(tiles)
         tiles.removeAll()
         tileSpecs.removeAll()
         rotationInProgress = false
@@ -614,10 +632,31 @@ public final class WallpaperController {
 
     deinit { shutdown() }
 
+    private func attachStartupTile(_ tile: TileProcess) {
+        let expectedSize = filter.outputSize
+        let expectedFilter = filter.rawValue
+        startupQueue.async {
+            switch tile.openSharedMemory(expectedSize: expectedSize) {
+            case .opened:
+                return
+            case .unavailable:
+                if !tile.isTerminated {
+                    Self.log("helper for \(tile.shmName) never published; tile stays black")
+                    tile.terminate()
+                }
+            case .sizeMismatch(let width, let height):
+                Self.log("helper for \(tile.shmName) publishes (\(width), \(height)) but filter "
+                    + "\(expectedFilter) expects \(expectedSize); tile stays black")
+                tile.terminate()
+            }
+        }
+    }
+
     /// Every spawned helper gets a fresh frame-file path so a replacement
     /// never collides with the tile it is replacing.
     private func spawnTile(_ spec: TileSpec) throws -> TileProcess {
-        let shmName = SharedFrames.tileURL(pid: getpid(), counter: shmCounter).path
+        let shmName = SharedFrames.tileURL(
+            in: tilesDirectory, pid: getpid(), counter: shmCounter).path
         shmCounter += 1
         return try TileProcess(
             helper: helper, shmName: shmName, rom: spec.rom, movie: spec.movie,
@@ -666,8 +705,13 @@ public final class WallpaperController {
             return
         }
 
+        let expectedSize = filter.outputSize
+        let expectedFilter = filter.rawValue
+        let rotationQueue = self.rotationQueue
         rotationQueue.async { [weak self] in
-            var live = replacement.openSharedMemory(timeout: 30)
+            let outcome = replacement.openSharedMemory(
+                timeout: 30, expectedSize: expectedSize)
+            var live = outcome == .opened
             if live {
                 // The segment appears before any fast-forward, so also wait
                 // for the first published frame: swapping earlier would show
@@ -680,27 +724,27 @@ public final class WallpaperController {
                 // tiles empties on shutdown; a session-end rotation must
                 // complete even when the rotation timer was never created.
                 guard let self, index < self.tiles.count else {
-                    replacement.terminate() // controller shut down mid-rotation
+                    rotationQueue.async { replacement.terminate() }
                     return
                 }
                 defer { self.rotationInProgress = false }
                 if index == self.takeoverSession?.tileIndex {
                     // The user took this tile over while its replacement was
                     // starting; never swap a tile out from under a session.
-                    replacement.terminate()
+                    rotationQueue.async { replacement.terminate() }
+                    return
+                }
+                if case .sizeMismatch(let width, let height) = outcome {
+                    Self.log("replacement helper for \(replacement.shmName) publishes (\(width), \(height)), expected \(expectedSize) for \(expectedFilter); keeping old tile")
+                    rotationQueue.async { replacement.terminate() }
                     return
                 }
                 guard live else {
                     Self.log("replacement helper for \(replacement.shmName) never published; keeping old tile")
-                    replacement.terminate()
+                    rotationQueue.async { replacement.terminate() }
                     return
                 }
-                if let size = replacement.frameSize, size != self.filter.outputSize {
-                    Self.log("replacement helper for \(replacement.shmName) publishes \(size), expected \(self.filter.outputSize); keeping old tile")
-                    replacement.terminate()
-                    return
-                }
-                self.tiles[index].terminate()
+                let oldTile = self.tiles[index]
                 self.tiles[index] = replacement
                 self.tileSpecs[index] = spec
                 self.writeManifest()
@@ -709,6 +753,7 @@ public final class WallpaperController {
                 for slot in self.slots { slot.renderer.invalidateTile(index) }
                 // Pause may have flipped while the replacement was starting.
                 if self.emulationPaused { replacement.pause() }
+                rotationQueue.async { oldTile.terminate() }
             }
         }
     }

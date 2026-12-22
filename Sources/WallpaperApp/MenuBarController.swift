@@ -143,6 +143,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private(set) var updaterController: UpdaterController?
     private var saverBridge: SaverBridge?
     private var demand = PlaybackDemand()
+    private let libraryQueue = DispatchQueue(label: "content-library-scan", qos: .userInitiated)
+    private var startGeneration: UInt64 = 0
+    private var startInFlight = false
+    private var pendingInteractiveStart = false
 
     private let startStopItem = NSMenuItem()
     private let pauseItem = NSMenuItem()
@@ -401,18 +405,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Build a tile source from the configured library: each tile plays a
+    /// Build a tile source from a scanned library: each tile plays a
     /// random pick from the library (same policy as the CLI's library mode).
-    /// Returns nil when the folders are unset or yield nothing playable.
-    private static func makeTileSource(settings: WallpaperSettings)
+    /// Returns nil when the library yields nothing playable.
+    private static func makeTileSource(library: ContentLibrary, includeROMs: Bool)
         -> ((Set<String>, TileSelectionOccasion) -> TileSpec?)?
     {
-        guard let romsDir = settings.romsDir, !romsDir.isEmpty,
-              let moviesDir = settings.moviesDir, !moviesDir.isEmpty else { return nil }
-        let library = ContentLibrary(
-            romsDir: URL(fileURLWithPath: romsDir, isDirectory: true),
-            moviesDir: URL(fileURLWithPath: moviesDir, isDirectory: true))
-        let includeROMs = settings.includeROMsWithoutMovies
         guard library.randomTileSpec(includeROMsWithoutMovies: includeROMs) != nil else {
             return nil
         }
@@ -457,33 +455,53 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             refreshMenuTitles()
             return
         }
+        if startInFlight {
+            pendingInteractiveStart = pendingInteractiveStart || interactive
+            refreshMenuTitles()
+            return
+        }
         startPlayback(interactive: interactive)
     }
 
     private func startPlayback(interactive: Bool) {
         let settings = WallpaperSettings.load()
-        guard let tileSource = Self.makeTileSource(settings: settings) else {
-            log("no configured rom/movie matches; playback not started")
-            saverBridge?.markPlaybackUnavailable()
-            if interactive {
-                let alert = NSAlert()
-                alert.messageText = "Nothing to Play"
-                alert.informativeText = """
-                    Set a ROM folder and a Movies folder in Settings. Movies \
-                    (.fm2) are matched to ROMs (.nes) by the checksum in \
-                    their header. With "Include games without movies" on, \
-                    ROMs alone are enough; otherwise at least one movie must \
-                    match a ROM.
-                    """
-                alert.alertStyle = .warning
-                NSApp.activate(ignoringOtherApps: true)
-                alert.runModal()
-                openSettings()
+        guard let romsDir = settings.romsDir, !romsDir.isEmpty,
+              let moviesDir = settings.moviesDir, !moviesDir.isEmpty else {
+            handleNothingToPlay(interactive: interactive)
+            return
+        }
+        startGeneration &+= 1
+        let generation = startGeneration
+        startInFlight = true
+        pendingInteractiveStart = interactive
+        let romsURL = URL(fileURLWithPath: romsDir, isDirectory: true)
+        let moviesURL = URL(fileURLWithPath: moviesDir, isDirectory: true)
+        libraryQueue.async { [weak self] in
+            let library = ContentLibrary(
+                romsDir: romsURL, moviesDir: moviesURL, cache: .shared)
+            DispatchQueue.main.async {
+                guard let self, self.startGeneration == generation else { return }
+                self.startInFlight = false
+                let isInteractive = self.pendingInteractiveStart
+                self.pendingInteractiveStart = false
+                self.finishStartPlayback(library: library, interactive: isInteractive)
             }
+        }
+        refreshMenuTitles()
+    }
+
+    private func finishStartPlayback(library: ContentLibrary, interactive: Bool) {
+        demand.saver = saverBridge?.saverActive ?? false
+        guard demand.needsPlayback, controller == nil, let saverBridge else {
             refreshMenuTitles()
             return
         }
-        guard let saverBridge else { return }
+        let settings = WallpaperSettings.load()
+        guard let tileSource = Self.makeTileSource(
+            library: library, includeROMs: settings.includeROMsWithoutMovies) else {
+            handleNothingToPlay(interactive: interactive)
+            return
+        }
         do {
             let controller = try WallpaperController(
                 tileSource: tileSource,
@@ -508,6 +526,27 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         refreshMenuTitles()
     }
 
+    private func handleNothingToPlay(interactive: Bool) {
+        log("no configured rom/movie matches; playback not started")
+        saverBridge?.markPlaybackUnavailable()
+        if interactive {
+            let alert = NSAlert()
+            alert.messageText = "Nothing to Play"
+            alert.informativeText = """
+                Set a ROM folder and a Movies folder in Settings. Movies \
+                (.fm2) are matched to ROMs (.nes) by the checksum in \
+                their header. With "Include games without movies" on, \
+                ROMs alone are enough; otherwise at least one movie must \
+                match a ROM.
+                """
+            alert.alertStyle = .warning
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            openSettings()
+        }
+        refreshMenuTitles()
+    }
+
     private func showStartError(_ error: Error) {
         let alert = NSAlert()
         alert.messageText = "Could Not Start Wallpaper"
@@ -518,6 +557,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func stopPlayback() {
+        startGeneration &+= 1
+        startInFlight = false
+        pendingInteractiveStart = false
         controller?.shutdown()
         controller = nil
         refreshMenuTitles()

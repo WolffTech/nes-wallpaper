@@ -88,7 +88,8 @@ func makeTileSource() -> (Set<String>, TileSelectionOccasion) -> TileSpec? {
     if let romsDir, let moviesDir {
         let library = ContentLibrary(
             romsDir: URL(fileURLWithPath: romsDir, isDirectory: true),
-            moviesDir: URL(fileURLWithPath: moviesDir, isDirectory: true))
+            moviesDir: URL(fileURLWithPath: moviesDir, isDirectory: true),
+            cache: .shared)
         guard library.randomTileSpec(includeROMsWithoutMovies: true) != nil else {
             FileHandle.standardError.write(Data("nes-wallpaper: nothing playable in library\n".utf8))
             exit(1)

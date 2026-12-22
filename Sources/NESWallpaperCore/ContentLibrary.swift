@@ -25,31 +25,51 @@ public final class ContentLibrary {
     /// are excluded entirely, same as for matching.
     public private(set) var romsWithoutMovies: [URL] = []
 
-    public init(romsDir: URL, moviesDir: URL) {
+    public static let maxUnanchoredStartFrame = 18_000
+
+    public init(romsDir: URL, moviesDir: URL, cache: ContentLibraryCache? = nil) {
         let romURLs = Self.files(in: romsDir, extension: "nes")
         let movieURLs = Self.files(in: moviesDir, extension: "fm2")
 
         // First ROM with a given checksum wins (duplicates are the same game).
         var romsByChecksum: [Data: URL] = [:]
         for romURL in romURLs {
-            guard let checksum = Self.romChecksum(romURL) else { continue }
+            let checksum: Data?
+            if let cache {
+                checksum = cache.romChecksum(for: romURL, compute: Self.romChecksum)
+            } else {
+                checksum = Self.romChecksum(romURL)
+            }
+            guard let checksum else { continue }
             if romsByChecksum[checksum] == nil { romsByChecksum[checksum] = romURL }
         }
 
         var matchedChecksums: Set<Data> = []
         for movieURL in movieURLs {
-            guard let header = try? FM2Header.parse(fileURL: movieURL),
-                  !header.romChecksum.isEmpty,
-                  let romURL = romsByChecksum[header.romChecksum] else {
+            let metadata: CachedFM2Metadata?
+            if let cache {
+                metadata = cache.movieMetadata(for: movieURL, compute: Self.movieMetadata)
+            } else {
+                metadata = Self.movieMetadata(movieURL)
+            }
+            guard let metadata,
+                  !metadata.romChecksum.isEmpty,
+                  let romURL = romsByChecksum[metadata.romChecksum] else {
                 unmatched.append(movieURL)
                 continue
             }
-            matchedChecksums.insert(header.romChecksum)
+            matchedChecksums.insert(metadata.romChecksum)
             matches.append(MatchedMovie(
                 romURL: romURL,
                 movieURL: movieURL,
-                frameCount: header.frameCount,
+                frameCount: metadata.frameCount,
                 displayName: movieURL.deletingPathExtension().lastPathComponent))
+        }
+
+        if let cache {
+            cache.pruneMissingROMs(in: romsDir, keeping: romURLs)
+            cache.pruneMissingMovies(in: moviesDir, keeping: movieURLs)
+            cache.flush()
         }
 
         romsWithoutMovies = romsByChecksum
@@ -69,9 +89,8 @@ public final class ContentLibrary {
     /// no matching movie. Every movie for an excluded ROM is removed from the
     /// candidate pool, so alternate runs of the same game cannot bypass the
     /// exclusion. With randomizedStart, matched picks start at a random point
-    /// in the first 70% of the movie, which the helper reaches by emulating
-    /// every frame from power-on (seconds of black tile for a long movie) —
-    /// only affordable when something else stays on screen meanwhile.
+    /// in the first 70% of the movie (capped for anchor-less movies so
+    /// fast-forward stays within the rotation timeout).
     /// Without it, and for movie-less picks, playback starts at power-on.
     public func randomTileSpec(includeROMsWithoutMovies: Bool,
                                excludingROMs: Set<String> = [],
@@ -87,11 +106,25 @@ public final class ContentLibrary {
             return TileSpec(rom: eligibleROMs[index - eligibleMatches.count].path, movie: nil)
         }
         let match = eligibleMatches[index]
-        let maxStart = randomizedStart ? Int(Double(match.frameCount) * 0.7) : 0
+        let percentCap = Int(Double(match.frameCount) * 0.7)
+        let hasAnchors = FileManager.default.fileExists(atPath: match.movieURL.path + ".anchors")
+        let maxStart: Int
+        if !randomizedStart {
+            maxStart = 0
+        } else if hasAnchors {
+            maxStart = percentCap
+        } else {
+            maxStart = min(percentCap, Self.maxUnanchoredStartFrame)
+        }
         return TileSpec(
             rom: match.romURL.path,
             movie: match.movieURL.path,
             startFrame: maxStart > 0 ? Int.random(in: 0...maxStart) : 0)
+    }
+
+    static func movieMetadata(_ url: URL) -> CachedFM2Metadata? {
+        guard let header = try? FM2Header.parse(fileURL: url) else { return nil }
+        return CachedFM2Metadata(romChecksum: header.romChecksum, frameCount: header.frameCount)
     }
 
     /// MD5 of the ROM bytes after the 16-byte iNES header, or nil if the file

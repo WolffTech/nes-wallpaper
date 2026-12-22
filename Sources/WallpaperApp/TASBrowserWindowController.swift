@@ -40,7 +40,7 @@ final class TASBrowserModel: ObservableObject {
     }
 
     private let client = TASVideosClient()
-    private let installer = MovieInstaller()
+    private let installer = MovieInstaller(cache: .shared)
     private let store: TASCatalogStore
     private let matches: (TASPublication, String) -> Bool
 
@@ -141,7 +141,8 @@ final class TASBrowserModel: ObservableObject {
         let current = rowStates
         Task.detached {
             let installed = MovieInstaller.installedFileNames(in: dirs.movies)
-            let library = ContentLibrary(romsDir: dirs.roms, moviesDir: dirs.movies)
+            let library = ContentLibrary(
+                romsDir: dirs.roms, moviesDir: dirs.movies, cache: .shared)
             let matchedNames = Set(library.matches.map { $0.movieURL.lastPathComponent })
             var next: [Int: RowState] = [:]
             for pub in pubs {
