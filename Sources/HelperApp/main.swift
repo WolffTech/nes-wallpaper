@@ -5,20 +5,24 @@ import Foundation
 import CFCEUX
 import CShm
 
-// Usage: nes-helper --shm <frame-file-path> --rom <path> [--movie <path.fm2>]
+// Usage: nes-helper (--posix-shm <name> | --shm <frame-file-path>)
+//        [--saver-shm <frame-file-path>] --rom <path> [--movie <path.fm2>]
 //        [--start-frame N] [--loop] [--filter <name>] [--low-power]
 //
-// Runs one FCEUX instance at the NES NTSC rate and publishes frames into a
-// shared frame file (created here, mmapped by readers) at 60 fps normally or
-// 30 fps in Low Power Mode. Quits on SIGTERM/SIGINT, stdin "quit"/EOF, or orphaning.
-// --start-frame fast-forwards the movie (unpaced, render skipped) so the
-// tile starts mid-game, like the original saver's checkpoints.
+// Runs one FCEUX instance at the NES NTSC rate and publishes frames into
+// shared memory (POSIX RAM by default, or a file-backed mapping) at 60 fps
+// normally or 30 fps in Low Power Mode, optionally mirroring frames to a
+// file-backed segment while the screensaver is active. Quits on
+// SIGTERM/SIGINT, stdin "quit"/EOF, or orphaning. --start-frame
+// fast-forwards the movie (unpaced, render skipped) so the tile starts
+// mid-game, like the original saver's checkpoints.
 //
 // stdin is the control channel, one command per line: quit, pause, resume,
-// low-power, normal-power, takeover, release, and "input <hex>" (pad-0 button
-// byte). "takeover" stops movie playback in place — game state is preserved
-// and the live pad drives the game from the next frame; "release" hands the
-// tile back (the movie restarts from frame 0 when --loop is set).
+// low-power, normal-power, takeover, release, "saver-mirror <path>",
+// saver-stop, and "input <hex>" (pad-0 button byte). "takeover" stops movie
+// playback in place — game state is preserved and the live pad drives the
+// game from the next frame; "release" hands the tile back (the movie
+// restarts from frame 0 when --loop is set).
 
 func log(_ msg: String) {
     FileHandle.standardError.write("nes-helper[\(getpid())]: \(msg)\n".data(using: .utf8)!)
@@ -39,7 +43,20 @@ let filterMap: [String: (Int32, Int32)] = [
     "scale3x": (5, 0),
 ]
 
-var shmName: String?
+enum PrimaryShmTarget {
+    case posix(String)
+    case file(String)
+
+    var name: String {
+        switch self {
+        case .posix(let name): return name
+        case .file(let path): return path
+        }
+    }
+}
+
+var primaryTarget: PrimaryShmTarget?
+var initialSaverShmPath: String?
 var romPath: String?
 var moviePath: String?
 var startFrame = 0
@@ -52,7 +69,14 @@ var args = Array(CommandLine.arguments.dropFirst())
 while !args.isEmpty {
     let arg = args.removeFirst()
     switch arg {
-    case "--shm" where !args.isEmpty: shmName = args.removeFirst()
+    case "--shm" where !args.isEmpty:
+        guard primaryTarget == nil else { badArgs = true; break }
+        primaryTarget = .file(args.removeFirst())
+    case "--posix-shm" where !args.isEmpty:
+        guard primaryTarget == nil else { badArgs = true; break }
+        primaryTarget = .posix(args.removeFirst())
+    case "--saver-shm" where !args.isEmpty:
+        initialSaverShmPath = args.removeFirst()
     case "--rom" where !args.isEmpty: romPath = args.removeFirst()
     case "--movie" where !args.isEmpty: moviePath = args.removeFirst()
     case "--start-frame" where !args.isEmpty:
@@ -65,12 +89,14 @@ while !args.isEmpty {
     }
 }
 
-guard !badArgs, let shmName, let romPath, let filter = filterMap[filterName] else {
-    FileHandle.standardError.write("usage: nes-helper --shm <frame-file-path> --rom <path> [--movie <path.fm2>] [--start-frame N] [--loop] [--filter \(filterMap.keys.sorted().joined(separator: "|"))] [--low-power]\n".data(using: .utf8)!)
+guard !badArgs, let primaryTarget, let romPath, let filter = filterMap[filterName] else {
+    FileHandle.standardError.write("usage: nes-helper (--posix-shm <name> | --shm <frame-file-path>) [--saver-shm <frame-file-path>] --rom <path> [--movie <path.fm2>] [--start-frame N] [--loop] [--filter \(filterMap.keys.sorted().joined(separator: "|"))] [--low-power]\n".data(using: .utf8)!)
     exit(2)
 }
 
-let control = ControlState(lowPowerMode: initialLowPowerMode)
+let control = ControlState(
+    lowPowerMode: initialLowPowerMode,
+    saverMirrorPath: initialSaverShmPath)
 
 // Anchor sidecar ("<movie>.anchors", written by the movie converter): FCEUX
 // savestates force-loaded at fixed movie frames to re-sync playback of movies
@@ -135,10 +161,62 @@ guard fceux_set_video_filter(filter.0, filter.1) != 0 else {
 let frameWidth = Int(fceux_frame_width())
 let frameHeight = Int(fceux_frame_height())
 
-guard let shm = nes_shm_create(shmName, UInt32(frameWidth), UInt32(frameHeight)) else {
-    log("failed to create shm \(shmName)"); exit(1)
+let shm: UnsafeMutablePointer<nes_shm_t>
+switch primaryTarget {
+case .posix(let name):
+    guard let created = nes_shm_create_posix(name, UInt32(frameWidth), UInt32(frameHeight)) else {
+        log("failed to create posix shm \(name)"); exit(1)
+    }
+    shm = created
+case .file(let path):
+    guard let created = nes_shm_create(path, UInt32(frameWidth), UInt32(frameHeight)) else {
+        log("failed to create shm \(path)"); exit(1)
+    }
+    shm = created
 }
-log("started: shm=\(shmName) rom=\(romPath) movie=\(moviePath ?? "none")\(loopMovie ? " loop" : "") filter=\(filterName) \(frameWidth)x\(frameHeight)\(initialLowPowerMode ? " low-power" : "")")
+
+var saverShm: UnsafeMutablePointer<nes_shm_t>?
+var activeSaverMirrorPath: String?
+var publishedFrameCount: UInt32 = 0
+
+func mirrorFrameToSaver(srcIndex: UInt32, frameCount: UInt32,
+                        moviePlaying: UInt32, movieFrame: UInt32) {
+    guard let saverShm else { return }
+    let saverBack = 1 - (nes_shm_load(&saverShm.pointee.front) & 1)
+    nes_shm_copy_pixels(
+        nes_shm_pixels(saverShm, saverBack), saverShm.pointee.pitch,
+        nes_shm_pixels(shm, srcIndex & 1), shm.pointee.pitch,
+        shm.pointee.width, shm.pointee.height)
+    nes_shm_store(&saverShm.pointee.front, saverBack)
+    nes_shm_store(&saverShm.pointee.frame_count, frameCount)
+    nes_shm_store(&saverShm.pointee.movie_playing, moviePlaying)
+    nes_shm_store(&saverShm.pointee.movie_frame, movieFrame)
+}
+
+func syncSaverMirror(desiredPath: String?) {
+    guard desiredPath != activeSaverMirrorPath else { return }
+    if let existing = saverShm {
+        nes_shm_close(existing, activeSaverMirrorPath, 1)
+        saverShm = nil
+    }
+    activeSaverMirrorPath = desiredPath
+    guard let desiredPath else { return }
+    guard let created = nes_shm_create(desiredPath, UInt32(frameWidth), UInt32(frameHeight)) else {
+        log("failed to create saver mirror \(desiredPath)")
+        return
+    }
+    saverShm = created
+    if publishedFrameCount > 0 {
+        mirrorFrameToSaver(
+            srcIndex: nes_shm_load(&shm.pointee.front),
+            frameCount: publishedFrameCount,
+            moviePlaying: nes_shm_load(&shm.pointee.movie_playing),
+            movieFrame: nes_shm_load(&shm.pointee.movie_frame))
+    }
+}
+
+syncSaverMirror(desiredPath: initialSaverShmPath)
+log("started: shm=\(primaryTarget.name) rom=\(romPath) movie=\(moviePath ?? "none")\(loopMovie ? " loop" : "") filter=\(filterName) \(frameWidth)x\(frameHeight)\(initialLowPowerMode ? " low-power" : "")")
 if let anchors { log("loaded \(anchors.frames.count) movie anchors") }
 
 signal(SIGTERM, SIG_IGN)
@@ -162,6 +240,7 @@ Thread.detachNewThread {
         case "normal-power": log("normal-power mode"); control.setLowPowerMode(false)
         case "takeover": log("takeover requested"); control.setTakenOver(true)
         case "release": log("release requested"); control.setTakenOver(false)
+        case "saver-stop": control.setSaverMirrorPath(nil)
         default:
             // "input <hex>": pad-0 button byte, applied by the emulation
             // loop each tick while taken over. FCEUX calls stay on the
@@ -169,6 +248,9 @@ Thread.detachNewThread {
             if command.hasPrefix("input "),
                let buttons = UInt8(command.dropFirst(6), radix: 16) {
                 control.setPadButtons(buttons)
+            } else if command.hasPrefix("saver-mirror ") {
+                let path = String(command.dropFirst("saver-mirror ".count))
+                if !path.isEmpty { control.setSaverMirrorPath(path) }
             }
         }
     }
@@ -229,7 +311,6 @@ if moviePath != nil, startFrame > 0 {
 applyQoS(.playback)
 
 var pacer = FramePacer()
-var publishedFrameCount: UInt32 = 0
 var lastPpidCheck = DispatchTime.now().uptimeNanoseconds
 var movieEnded = false
 var liveInputActive = false
@@ -293,17 +374,24 @@ func runFrame(publish: Bool, pad: UInt8) -> Bool {
     }
 
     if publish {
-        let back = 1 - nes_shm_load(&shm.pointee.front)
+        let back = 1 - (nes_shm_load(&shm.pointee.front) & 1)
         guard fceux_run_frame_into(
             nes_shm_pixels(shm, back), Int32(shm.pointee.pitch)) != 0 else {
             log("failed to render into shared frame buffer; exiting")
             return false
         }
+        let moviePlaying = UInt32(fceux_movie_is_playing())
+        let movieFrame = UInt32(max(0, fceux_movie_frame()))
         nes_shm_store(&shm.pointee.front, back)
         publishedFrameCount &+= 1
         nes_shm_store(&shm.pointee.frame_count, publishedFrameCount)
-        nes_shm_store(&shm.pointee.movie_playing, UInt32(fceux_movie_is_playing()))
-        nes_shm_store(&shm.pointee.movie_frame, UInt32(max(0, fceux_movie_frame())))
+        nes_shm_store(&shm.pointee.movie_playing, moviePlaying)
+        nes_shm_store(&shm.pointee.movie_frame, movieFrame)
+        mirrorFrameToSaver(
+            srcIndex: back,
+            frameCount: publishedFrameCount,
+            moviePlaying: moviePlaying,
+            movieFrame: movieFrame)
     } else {
         _ = fceux_run_frame(2) // exact core frame, no color conversion
     }
@@ -323,7 +411,7 @@ func runFrame(publish: Bool, pad: UInt8) -> Bool {
 }
 
 emulation: while true {
-    let permission = control.waitUntilRunnable()
+    let permission = control.waitUntilRunnable(activeMirrorPath: activeSaverMirrorPath)
     if permission.quit { break emulation }
     if permission.resumed {
         // Do not burst-run frames to catch up with time spent paused.
@@ -332,6 +420,7 @@ emulation: while true {
 
     let preSleepState = control.read()
     if preSleepState.quit { break emulation }
+    syncSaverMirror(desiredPath: preSleepState.saverMirrorPath)
     if preSleepState.paused { continue }
     syncTakeoverState(preSleepState)
 
@@ -353,6 +442,7 @@ emulation: while true {
 
     let state = control.read()
     if state.quit { break emulation }
+    syncSaverMirror(desiredPath: state.saverMirrorPath)
     if state.paused { continue }
     syncTakeoverState(state)
 
@@ -372,5 +462,13 @@ emulation: while true {
 }
 
 takeoverAudio?.stop()
-nes_shm_close(shm, shmName, 1)
+if let saverShm {
+    nes_shm_close(saverShm, activeSaverMirrorPath, 1)
+}
+switch primaryTarget {
+case .posix(let name):
+    nes_shm_close_posix(shm, name, 1)
+case .file(let path):
+    nes_shm_close(shm, path, 1)
+}
 log("exiting")

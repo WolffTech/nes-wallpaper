@@ -118,6 +118,7 @@ public final class WallpaperController {
     /// Publishes frames to the saver and tracks whether it is consuming them.
     private let saverBridge: SaverBridge
     private let ownsSaverBridge: Bool
+    private var saverMirrorsPublished = false
 
     /// Reduces publication/presentation to 30 fps and renders the wallpaper
     /// at logical rather than Retina resolution. Core emulation remains exact
@@ -323,6 +324,9 @@ public final class WallpaperController {
             self.saverBridge.onActivityChanged = { [weak self] _ in
                 self?.saverActivityChanged()
             }
+            if self.saverBridge.saverActive {
+                saverActivityChanged()
+            }
         }
     }
 
@@ -473,9 +477,37 @@ public final class WallpaperController {
         }
     }
 
-    /// Re-evaluate automatic pausing after the saver heartbeat changes.
+    /// Re-evaluate automatic pausing and on-demand saver mirroring after
+    /// the saver heartbeat changes.
     public func saverActivityChanged() {
+        reconcileSaverMirrors()
         updatePauseState()
+    }
+
+    private func reconcileSaverMirrors() {
+        if saverBridge.saverActive {
+            try? SharedFrames.prepareTilesDirectory(at: tilesDirectory)
+            var changed = false
+            for tile in tiles where tile.isRunning && tile.saverMirrorPath == nil {
+                let path = SharedFrames.tileURL(
+                    in: tilesDirectory, pid: getpid(), counter: shmCounter).path
+                shmCounter += 1
+                tile.enableSaverMirror(path: path)
+                changed = true
+            }
+            if changed || !saverMirrorsPublished {
+                writeManifest()
+            }
+        } else {
+            var changed = false
+            for tile in tiles where tile.saverMirrorPath != nil {
+                tile.disableSaverMirror()
+                changed = true
+            }
+            if changed || saverMirrorsPublished {
+                writeManifest()
+            }
+        }
     }
 
     // MARK: Live-play takeover
@@ -599,7 +631,13 @@ public final class WallpaperController {
             tileHeight: filter.outputSize.height,
             lowPowerMode: lowPowerMode,
             shuffleDisplays: shuffleDisplays))
-        saverBridge.publish(tiles: tiles.map(\.shmName))
+        if saverBridge.saverActive {
+            saverBridge.publish(tiles: tiles.map { $0.saverMirrorPath ?? "" })
+            saverMirrorsPublished = true
+        } else {
+            saverBridge.clearTiles()
+            saverMirrorsPublished = false
+        }
     }
 
     public func shutdown() {
@@ -623,6 +661,7 @@ public final class WallpaperController {
         }
         pauseObservers.removeAll()
         saverBridge.clearTiles()
+        saverMirrorsPublished = false
         if ownsSaverBridge { saverBridge.shutdown() }
         TileProcess.terminateAll(tiles)
         tiles.removeAll()
@@ -652,14 +691,24 @@ public final class WallpaperController {
         }
     }
 
-    /// Every spawned helper gets a fresh frame-file path so a replacement
-    /// never collides with the tile it is replacing.
+    /// Every spawned helper gets a fresh POSIX shared-memory name so a
+    /// replacement never collides with the tile it is replacing.
     private func spawnTile(_ spec: TileSpec) throws -> TileProcess {
-        let shmName = SharedFrames.tileURL(
-            in: tilesDirectory, pid: getpid(), counter: shmCounter).path
+        let counter = shmCounter
         shmCounter += 1
+        let transport = TileTransport.posix(
+            name: SharedFrames.posixTileName(pid: getpid(), counter: counter))
+        let saverMirrorPath: String?
+        if saverBridge.saverActive {
+            try? SharedFrames.prepareTilesDirectory(at: tilesDirectory)
+            saverMirrorPath = SharedFrames.tileURL(
+                in: tilesDirectory, pid: getpid(), counter: counter).path
+        } else {
+            saverMirrorPath = nil
+        }
         return try TileProcess(
-            helper: helper, shmName: shmName, rom: spec.rom, movie: spec.movie,
+            helper: helper, transport: transport, saverMirrorPath: saverMirrorPath,
+            rom: spec.rom, movie: spec.movie,
             startFrame: spec.startFrame, filter: filter,
             lowPowerMode: lowPowerMode)
     }
@@ -747,6 +796,17 @@ public final class WallpaperController {
                 let oldTile = self.tiles[index]
                 self.tiles[index] = replacement
                 self.tileSpecs[index] = spec
+                if self.saverBridge.saverActive {
+                    if replacement.saverMirrorPath == nil {
+                        try? SharedFrames.prepareTilesDirectory(at: self.tilesDirectory)
+                        let path = SharedFrames.tileURL(
+                            in: self.tilesDirectory, pid: getpid(), counter: self.shmCounter).path
+                        self.shmCounter += 1
+                        replacement.enableSaverMirror(path: path)
+                    }
+                } else if replacement.saverMirrorPath != nil {
+                    replacement.disableSaverMirror()
+                }
                 self.writeManifest()
                 // The replacement restarts frame_count; force a re-upload so
                 // a coincidental match can't leave the old game on screen.

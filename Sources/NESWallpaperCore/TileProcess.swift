@@ -3,6 +3,7 @@
 
 import AppKit
 import CShm
+import Metal
 
 /// Anything TileGridRenderer can pull frames from: the app's live helper
 /// processes, or the screensaver's read-only mappings of their frame files.
@@ -14,6 +15,108 @@ public protocol TileFrameSource {
     /// segment is mapped.
     func withFrontBuffer<R>(_ body: (UnsafeRawPointer, _ bytesPerRow: Int) -> R)
         -> (frameCount: UInt32, result: R)?
+    func frontTexture(for device: MTLDevice)
+        -> (frameCount: UInt32, texture: MTLTexture)?
+}
+
+public extension TileFrameSource {
+    func frontTexture(for device: MTLDevice)
+        -> (frameCount: UInt32, texture: MTLTexture)?
+    {
+        nil
+    }
+}
+
+public enum TileTransport: Equatable, Sendable {
+    case posix(name: String)
+    case file(path: String)
+
+    public var identifier: String {
+        switch self {
+        case .posix(let name): return name
+        case .file(let path): return path
+        }
+    }
+}
+
+private final class MappedShmRegion {
+    let shm: UnsafeMutablePointer<nes_shm_t>
+    let mappedLength: Int
+    let isPosix: Bool
+
+    init(shm: UnsafeMutablePointer<nes_shm_t>, isPosix: Bool) {
+        self.shm = shm
+        self.mappedLength = Int(nes_shm_mapped_size(shm))
+        self.isPosix = isPosix
+    }
+
+    deinit {
+        if isPosix {
+            nes_shm_close_posix(shm, nil, 0)
+        } else {
+            nes_shm_close(shm, nil, 0)
+        }
+    }
+}
+
+private final class ZeroCopyMetalBacking {
+    let deviceID: ObjectIdentifier
+    let buffer: MTLBuffer
+    let textures: (MTLTexture, MTLTexture)
+
+    init?(device: MTLDevice, region: MappedShmRegion) {
+        guard device.hasUnifiedMemory else { return nil }
+        let shm = region.shm
+        guard shm.pointee.version == NES_SHM_VERSION_V3 else { return nil }
+
+        let pageSize = Int(getpagesize())
+        guard region.mappedLength > 0,
+              region.mappedLength.isMultiple(of: pageSize) else { return nil }
+
+        let align = max(1, device.minimumLinearTextureAlignment(for: .bgra8Unorm))
+        let width = Int(shm.pointee.width)
+        let height = Int(shm.pointee.height)
+        let pitch = Int(shm.pointee.pitch)
+        let offset0 = Int(nes_shm_pixel_offset(shm, 0))
+        let offset1 = Int(nes_shm_pixel_offset(shm, 1))
+        let bufBytes = Int(nes_shm_buf_bytes(shm.pointee.pitch, shm.pointee.height))
+
+        guard pitch.isMultiple(of: align),
+              offset0.isMultiple(of: align),
+              offset1.isMultiple(of: align),
+              offset1 + bufBytes <= region.mappedLength else { return nil }
+
+        guard let buffer = device.makeBuffer(
+            bytesNoCopy: UnsafeMutableRawPointer(shm),
+            length: region.mappedLength,
+            options: .storageModeShared,
+            deallocator: { _, _ in
+                withExtendedLifetime(region) {}
+            }
+        ) else { return nil }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+
+        guard let texture0 = buffer.makeTexture(
+            descriptor: descriptor, offset: offset0, bytesPerRow: pitch),
+              let texture1 = buffer.makeTexture(
+            descriptor: descriptor, offset: offset1, bytesPerRow: pitch)
+        else { return nil }
+
+        self.deviceID = ObjectIdentifier(device)
+        self.buffer = buffer
+        self.textures = (texture0, texture1)
+    }
+
+    func texture(at index: UInt32) -> MTLTexture {
+        index == 0 ? textures.0 : textures.1
+    }
 }
 
 /// Read-only mapping of one tile's frame file, for readers outside the app
@@ -41,7 +144,7 @@ public final class MappedTile: TileFrameSource {
         -> (frameCount: UInt32, result: R)?
     {
         let count = nes_shm_load(&shm.pointee.frame_count)
-        let idx = nes_shm_load(&shm.pointee.front)
+        let idx = nes_shm_load(&shm.pointee.front) & 1
         let result = body(nes_shm_pixels(shm, idx), Int(shm.pointee.pitch))
         return (count, result)
     }
@@ -63,8 +166,8 @@ public struct NESButtons: OptionSet, Sendable {
     public static let right = NESButtons(rawValue: 1 << 7)
 }
 
-/// One wallpaper tile: a nes-helper child process publishing frames into a
-/// shared frame file (see SharedFrames), plus the app-side reader for it.
+/// One wallpaper tile: a nes-helper child process publishing frames into
+/// shared memory (POSIX RAM or file-backed), plus the app-side reader for it.
 public final class TileProcess: TileFrameSource {
     enum SharedMemoryOpenOutcome: Equatable {
         case opened
@@ -72,21 +175,55 @@ public final class TileProcess: TileFrameSource {
         case sizeMismatch(width: Int, height: Int)
     }
 
-    public let shmName: String
+    public let transport: TileTransport
+    public var shmName: String { transport.identifier }
+    public var saverMirrorPath: String? {
+        stateLock.withLock { _saverMirrorPath }
+    }
 
     private let process: Process
     private let stdin: FileHandle
     private let stateLock = NSLock()
     private let stdinLock = NSLock()
-    private var shm: UnsafeMutablePointer<nes_shm_t>?
+    private var region: MappedShmRegion?
+    private var metalBacking: ZeroCopyMetalBacking?
+    private var zeroCopyUnavailable = false
+    private var _saverMirrorPath: String?
     private var terminationSignaled = false
     private var terminated = false
 
-    public init(helper: URL, shmName: String, rom: String, movie: String?,
+    public var isRunning: Bool { process.isRunning }
+
+    var isZeroCopyActive: Bool {
+        stateLock.withLock { metalBacking != nil }
+    }
+
+    var isTerminated: Bool {
+        stateLock.withLock { terminated || terminationSignaled }
+    }
+
+    private var isFinished: Bool {
+        stateLock.withLock { terminated }
+    }
+
+    public init(helper: URL, transport: TileTransport,
+                saverMirrorPath: String? = nil,
+                rom: String, movie: String?,
                 startFrame: Int = 0, loop: Bool = true,
                 filter: VideoFilter = .none, lowPowerMode: Bool = false) throws {
-        self.shmName = shmName
-        var arguments = ["--shm", shmName, "--rom", rom, "--filter", filter.rawValue]
+        self.transport = transport
+        self._saverMirrorPath = saverMirrorPath
+        var arguments: [String]
+        switch transport {
+        case .posix(let name):
+            arguments = ["--posix-shm", name]
+        case .file(let path):
+            arguments = ["--shm", path]
+        }
+        if let saverMirrorPath {
+            arguments += ["--saver-shm", saverMirrorPath]
+        }
+        arguments += ["--rom", rom, "--filter", filter.rawValue]
         if let movie {
             arguments += ["--movie", movie]
             if startFrame > 0 { arguments += ["--start-frame", String(startFrame)] }
@@ -105,14 +242,14 @@ public final class TileProcess: TileFrameSource {
         try process.run()
     }
 
-    public var isRunning: Bool { process.isRunning }
-
-    var isTerminated: Bool {
-        stateLock.withLock { terminated || terminationSignaled }
-    }
-
-    private var isFinished: Bool {
-        stateLock.withLock { terminated }
+    public convenience init(helper: URL, shmName: String, rom: String, movie: String?,
+                            startFrame: Int = 0, loop: Bool = true,
+                            filter: VideoFilter = .none, lowPowerMode: Bool = false) throws {
+        try self.init(
+            helper: helper, transport: .file(path: shmName),
+            saverMirrorPath: nil, rom: rom, movie: movie,
+            startFrame: startFrame, loop: loop,
+            filter: filter, lowPowerMode: lowPowerMode)
     }
 
     /// The helper creates the segment only after it has loaded the ROM, so
@@ -127,8 +264,8 @@ public final class TileProcess: TileFrameSource {
         expectedSize: (width: Int, height: Int)?
     ) -> SharedMemoryOpenOutcome {
         let initial: SharedMemoryOpenOutcome? = stateLock.withLock {
-            if let shm {
-                let size = (Int(shm.pointee.width), Int(shm.pointee.height))
+            if let region {
+                let size = (Int(region.shm.pointee.width), Int(region.shm.pointee.height))
                 if let expectedSize, size != expectedSize {
                     return .sizeMismatch(width: size.0, height: size.1)
                 }
@@ -142,30 +279,34 @@ public final class TileProcess: TileFrameSource {
         let deadline = Date(timeIntervalSinceNow: timeout)
         while true {
             if isTerminated { return .unavailable }
-            if let mapped = nes_shm_open(shmName) {
-                let width = Int(mapped.pointee.width)
-                let height = Int(mapped.pointee.height)
+            let openedRegion: MappedShmRegion?
+            switch transport {
+            case .posix(let name):
+                if let mapped = nes_shm_open_posix(name) {
+                    nes_shm_unlink_posix(name)
+                    openedRegion = MappedShmRegion(shm: mapped, isPosix: true)
+                } else {
+                    openedRegion = nil
+                }
+            case .file(let path):
+                if let mapped = nes_shm_open(path) {
+                    openedRegion = MappedShmRegion(shm: mapped, isPosix: false)
+                } else {
+                    openedRegion = nil
+                }
+            }
+            if let openedRegion {
+                let width = Int(openedRegion.shm.pointee.width)
+                let height = Int(openedRegion.shm.pointee.height)
                 if let expectedSize, (width, height) != expectedSize {
-                    nes_shm_close(mapped, shmName, 0)
                     return .sizeMismatch(width: width, height: height)
                 }
-                var shouldCloseMapped = false
-                let outcome: SharedMemoryOpenOutcome = stateLock.withLock {
-                    if terminated || terminationSignaled {
-                        shouldCloseMapped = true
-                        return .unavailable
-                    }
-                    if shm != nil {
-                        shouldCloseMapped = true
-                        return .opened
-                    }
-                    shm = mapped
+                return stateLock.withLock {
+                    if terminated || terminationSignaled { return .unavailable }
+                    if region != nil { return .opened }
+                    region = openedRegion
                     return .opened
                 }
-                if shouldCloseMapped {
-                    nes_shm_close(mapped, shmName, 0)
-                }
-                return outcome
             }
             if !process.isRunning || Date() >= deadline { return .unavailable }
             usleep(50_000)
@@ -174,16 +315,41 @@ public final class TileProcess: TileFrameSource {
 
     public var frameCount: UInt32 {
         stateLock.withLock {
-            guard let shm else { return 0 }
-            return nes_shm_load(&shm.pointee.frame_count)
+            guard let region else { return 0 }
+            return nes_shm_load(&region.shm.pointee.frame_count)
         }
     }
 
     /// Frame dimensions from the shm header, once the segment is open.
     public var frameSize: (width: Int, height: Int)? {
         stateLock.withLock {
-            guard let shm else { return nil }
-            return (Int(shm.pointee.width), Int(shm.pointee.height))
+            guard let region else { return nil }
+            return (Int(region.shm.pointee.width), Int(region.shm.pointee.height))
+        }
+    }
+
+    public func frontTexture(for device: MTLDevice)
+        -> (frameCount: UInt32, texture: MTLTexture)?
+    {
+        stateLock.withLock {
+            guard let region else { return nil }
+            let backing: ZeroCopyMetalBacking?
+            if let existing = metalBacking, existing.deviceID == ObjectIdentifier(device) {
+                backing = existing
+            } else if !zeroCopyUnavailable {
+                backing = ZeroCopyMetalBacking(device: device, region: region)
+                if let backing {
+                    metalBacking = backing
+                } else {
+                    zeroCopyUnavailable = true
+                }
+            } else {
+                backing = nil
+            }
+            guard let backing else { return nil }
+            let count = nes_shm_load(&region.shm.pointee.frame_count)
+            let idx = nes_shm_load(&region.shm.pointee.front) & 1
+            return (count, backing.texture(at: idx))
         }
     }
 
@@ -196,9 +362,10 @@ public final class TileProcess: TileFrameSource {
         -> (frameCount: UInt32, result: R)?
     {
         stateLock.withLock {
-            guard let shm else { return nil }
+            guard let region else { return nil }
+            let shm = region.shm
             let count = nes_shm_load(&shm.pointee.frame_count)
-            let idx = nes_shm_load(&shm.pointee.front)
+            let idx = nes_shm_load(&shm.pointee.front) & 1
             let result = body(nes_shm_pixels(shm, idx), Int(shm.pointee.pitch))
             return (count, result)
         }
@@ -210,19 +377,39 @@ public final class TileProcess: TileFrameSource {
         send(enabled ? "low-power\n" : "normal-power\n")
     }
 
+    public func enableSaverMirror(path: String) {
+        stdinLock.withLock {
+            guard !isTerminated, process.isRunning else { return }
+            stateLock.withLock { _saverMirrorPath = path }
+            try? stdin.write(contentsOf: Data("saver-mirror \(path)\n".utf8))
+        }
+    }
+
+    public func disableSaverMirror() {
+        stdinLock.withLock {
+            let hadMirror = stateLock.withLock { () -> Bool in
+                guard _saverMirrorPath != nil else { return false }
+                _saverMirrorPath = nil
+                return true
+            }
+            guard hadMirror, !isTerminated, process.isRunning else { return }
+            try? stdin.write(contentsOf: Data("saver-stop\n".utf8))
+        }
+    }
+
     /// Whether the helper is still driven by its TAS movie, from the shm
     /// header (false once taken over, or after a non-looped movie ends).
     public var moviePlaying: Bool {
         stateLock.withLock {
-            guard let shm else { return false }
-            return nes_shm_load(&shm.pointee.movie_playing) != 0
+            guard let region else { return false }
+            return nes_shm_load(&region.shm.pointee.movie_playing) != 0
         }
     }
 
     public var movieFrame: UInt32 {
         stateLock.withLock {
-            guard let shm else { return 0 }
-            return nes_shm_load(&shm.pointee.movie_frame)
+            guard let region else { return 0 }
+            return nes_shm_load(&region.shm.pointee.movie_frame)
         }
     }
 
@@ -260,14 +447,25 @@ public final class TileProcess: TileFrameSource {
     }
 
     private func finishTermination() {
-        let toClose = stateLock.withLock { () -> UnsafeMutablePointer<nes_shm_t>? in
+        let cleanup = stateLock.withLock {
+            () -> (MappedShmRegion?, ZeroCopyMetalBacking?, String?) in
             terminated = true
-            let existing = shm
-            shm = nil
-            return existing
+            let oldRegion = region
+            let oldBacking = metalBacking
+            let oldMirror = _saverMirrorPath
+            region = nil
+            metalBacking = nil
+            zeroCopyUnavailable = false
+            _saverMirrorPath = nil
+            return (oldRegion, oldBacking, oldMirror)
         }
-        if let toClose {
-            nes_shm_close(toClose, shmName, 0)
+        _ = cleanup.1
+        _ = cleanup.0
+        if case .posix(let name) = transport {
+            nes_shm_unlink_posix(name)
+        }
+        if let path = cleanup.2 {
+            unlink(path)
         }
     }
 

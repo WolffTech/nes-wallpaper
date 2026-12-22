@@ -97,6 +97,7 @@ final class ControlState {
         let lowPower: Bool
         let takenOver: Bool
         let pad: UInt8
+        let saverMirrorPath: String?
         let version: UInt64
     }
 
@@ -107,10 +108,12 @@ final class ControlState {
     private var lowPowerMode: Bool
     private var takenOver = false
     private var padButtons: UInt8 = 0
+    private var saverMirrorPath: String?
     private var version: UInt64 = 0
 
-    init(lowPowerMode: Bool) {
+    init(lowPowerMode: Bool, saverMirrorPath: String? = nil) {
         self.lowPowerMode = lowPowerMode
+        self.saverMirrorPath = saverMirrorPath
     }
 
     func setQuit() {
@@ -152,6 +155,14 @@ final class ControlState {
         lock.unlock()
     }
 
+    func setSaverMirrorPath(_ path: String?) {
+        updateControl {
+            guard saverMirrorPath != path else { return false }
+            saverMirrorPath = path
+            return true
+        }
+    }
+
     func read() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
@@ -161,16 +172,19 @@ final class ControlState {
             lowPower: lowPowerMode,
             takenOver: takenOver,
             pad: padButtons,
+            saverMirrorPath: saverMirrorPath,
             version: version)
     }
 
-    func waitUntilRunnable() -> (quit: Bool, resumed: Bool) {
+    func waitUntilRunnable(activeMirrorPath: String? = nil) -> (quit: Bool, resumed: Bool) {
         var waited = false
         while true {
             drainWakeups()
             let snapshot = read()
-            if snapshot.quit || !snapshot.paused {
-                return (snapshot.quit, waited)
+            if snapshot.quit || !snapshot.paused
+                || snapshot.saverMirrorPath != activeMirrorPath
+            {
+                return (snapshot.quit, waited && !snapshot.paused)
             }
             waited = true
             wakeup.wait()
