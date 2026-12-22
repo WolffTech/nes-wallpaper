@@ -23,6 +23,10 @@ public enum SharedFrames {
         directory.appendingPathComponent("nes.\(pid).\(counter).frame")
     }
 
+    public static func posixTileName(pid: pid_t, counter: Int) -> String {
+        "/nw.\(pid).\(counter)"
+    }
+
     /// Create the tiles directory and remove frame files left behind by app
     /// instances that are no longer running. Live files are untouched: a
     /// second app instance (e.g. a dev build) keeps its tiles.

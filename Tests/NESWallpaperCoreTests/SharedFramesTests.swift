@@ -11,6 +11,12 @@ final class SharedFramesTests: XCTestCase {
         XCTAssertEqual(SharedFrames.ownerPid(of: url.lastPathComponent), 4242)
     }
 
+    func testPosixTileNameFitsDarwinLimit() {
+        let name = SharedFrames.posixTileName(pid: 99999, counter: 12345)
+        XCTAssertTrue(name.hasPrefix("/"))
+        XCTAssertLessThanOrEqual(name.utf8.count, 31)
+    }
+
     func testOwnerPidRejectsForeignNames() {
         XCTAssertNil(SharedFrames.ownerPid(of: "manifest.json"))
         XCTAssertNil(SharedFrames.ownerPid(of: "nes.notapid.0.frame"))

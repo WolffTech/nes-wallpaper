@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,23 +14,23 @@ extern "C" {
 
 /* Shared-memory frame transport between a nes-helper emulator process
    (writer) and its readers: the wallpaper app, and the screensaver
-   plugin. The segment is a plain mmapped file (not POSIX shm) so the
-   sandboxed screensaver can open it read-only; any number of concurrent
-   read-only mappings is fine.
+   plugin.
+
+   v2 (file-backed): tightly packed (pitch == width * 4), pixel buffers
+   immediately following nes_shm_t. Used for on-demand /Users/Shared
+   mirror files readable by the sandboxed screensaver host.
+
+   v3 (POSIX shm_open): RAM-backed, 256-byte-aligned pitch and buffer
+   offsets, page-aligned total size for zero-copy Metal linear textures.
 
    Double-buffered: the writer fills buffer `back`, then publishes it by
    storing the buffer index into `front` (release). The reader loads
-   `front` (acquire) and reads that buffer. A frame may be skipped or
-   shown twice under scheduling jitter; it is never torn.
+   `front` (acquire) and reads that buffer. */
 
-   v2: frame dimensions are runtime fields chosen by the writer (they
-   depend on the video filter: 256x240 raw, 602x480 NTSC, up to 768x720
-   hq3x/scale3x). Two BGRX8888 buffers (bytes B,G,R,X in memory; the X
-   byte is undefined — treat as opaque) follow immediately after the
-   header, each width*height*4 bytes, tightly packed (pitch == width*4). */
-
-#define NES_SHM_MAGIC   0x4E455331u /* "NES1" */
-#define NES_SHM_VERSION 2u
+#define NES_SHM_MAGIC      0x4E455331u /* "NES1" */
+#define NES_SHM_VERSION    2u
+#define NES_SHM_VERSION_V3 3u
+#define NES_SHM_ALIGN      256u
 #define NES_SHM_MAX_WIDTH  768u
 #define NES_SHM_MAX_HEIGHT 720u
 
@@ -38,7 +39,7 @@ typedef struct {
     uint32_t version;
     uint32_t width;  /* set by the writer before magic appears */
     uint32_t height;
-    uint32_t pitch;  /* always width * 4 */
+    uint32_t pitch;  /* width * 4 in v2; 256-byte aligned in v3 */
 
     /* Written by the helper, read by the app. Use the nes_shm_load/store
        helpers below; Swift cannot express C11 atomics directly. */
@@ -47,7 +48,7 @@ typedef struct {
     volatile uint32_t movie_playing; /* 1 while an FM2 is driving input */
     volatile uint32_t movie_frame;   /* current movie frame index */
 
-    /* pixel buffers follow immediately after the struct */
+    /* pixel buffers follow after the header (tightly packed in v2, aligned in v3) */
 } nes_shm_t;
 
 static inline uint32_t nes_shm_load(const volatile uint32_t *p) {
@@ -58,29 +59,66 @@ static inline void nes_shm_store(volatile uint32_t *p, uint32_t v) {
     __atomic_store_n(p, v, __ATOMIC_RELEASE);
 }
 
+static inline size_t nes_shm_align_up(size_t value, size_t align) {
+    return (value + align - 1u) & ~(align - 1u);
+}
+
+static inline uint32_t nes_shm_aligned_pitch(uint32_t width) {
+    return (uint32_t)nes_shm_align_up((size_t)width * 4u, NES_SHM_ALIGN);
+}
+
+static inline size_t nes_shm_header_bytes(uint32_t version) {
+    return version == NES_SHM_VERSION_V3
+        ? nes_shm_align_up(sizeof(nes_shm_t), NES_SHM_ALIGN)
+        : sizeof(nes_shm_t);
+}
+
 static inline size_t nes_shm_pix_bytes(uint32_t width, uint32_t height) {
     return (size_t)width * height * 4u;
+}
+
+static inline size_t nes_shm_buf_bytes(uint32_t pitch, uint32_t height) {
+    return (size_t)pitch * (size_t)height;
 }
 
 static inline size_t nes_shm_total_size(uint32_t width, uint32_t height) {
     return sizeof(nes_shm_t) + 2u * nes_shm_pix_bytes(width, height);
 }
 
+static inline size_t nes_shm_pixel_offset(const nes_shm_t *shm, uint32_t idx) {
+    return nes_shm_header_bytes(shm->version)
+        + (size_t)idx * nes_shm_buf_bytes(shm->pitch, shm->height);
+}
+
 /* Start of pixel buffer `idx` (0 or 1). Shared by writer and reader so
    the layout lives in exactly one place. */
 static inline uint8_t *nes_shm_pixels(nes_shm_t *shm, uint32_t idx) {
-    return (uint8_t *)(shm + 1) + (size_t)idx * nes_shm_pix_bytes(shm->width, shm->height);
+    return (uint8_t *)shm + nes_shm_pixel_offset(shm, idx);
 }
 
-/* Create (writer) or open (reader) a mapping. Names are filesystem
-   paths in a directory that already exists, e.g.
-   "/Users/Shared/NESWallpaper/tiles/nes.12345.0.frame". The writer maps
-   read-write; nes_shm_open maps read-only. Returns NULL on failure. The
-   creator unlinks the file on nes_shm_close; existing mappings (and the
-   pages behind them) survive until every side unmaps. */
+static inline void nes_shm_copy_pixels(uint8_t *dst, uint32_t dst_pitch,
+                                       const uint8_t *src, uint32_t src_pitch,
+                                       uint32_t width, uint32_t height) {
+    size_t row_bytes = (size_t)width * 4u;
+    if (dst_pitch == src_pitch && dst_pitch == row_bytes) {
+        memcpy(dst, src, row_bytes * (size_t)height);
+        return;
+    }
+    for (uint32_t y = 0; y < height; ++y) {
+        memcpy(dst + (size_t)y * dst_pitch, src + (size_t)y * src_pitch, row_bytes);
+    }
+}
+
+size_t nes_shm_mapped_size(const nes_shm_t *shm);
+
 nes_shm_t *nes_shm_create(const char *path, uint32_t width, uint32_t height);
 nes_shm_t *nes_shm_open(const char *path);
 void nes_shm_close(nes_shm_t *shm, const char *path, int is_creator);
+
+nes_shm_t *nes_shm_create_posix(const char *name, uint32_t width, uint32_t height);
+nes_shm_t *nes_shm_open_posix(const char *name);
+void nes_shm_unlink_posix(const char *name);
+void nes_shm_close_posix(nes_shm_t *shm, const char *name, int is_creator);
 
 #ifdef __cplusplus
 }

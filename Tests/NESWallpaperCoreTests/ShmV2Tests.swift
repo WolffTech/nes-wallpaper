@@ -83,6 +83,73 @@ final class ShmV2Tests: XCTestCase {
         nes_shm_close(writer, shmName, 1)
     }
 
+    func testPosixV3CreateOpenAndUnlinkRoundTrip() {
+        let name = "/nw.t.\(getpid()).0"
+        defer { nes_shm_unlink_posix(name) }
+
+        guard let writer = nes_shm_create_posix(name, 602, 480) else {
+            XCTFail("posix create failed"); return
+        }
+        defer { nes_shm_close_posix(writer, name, 1) }
+
+        XCTAssertEqual(writer.pointee.version, NES_SHM_VERSION_V3)
+        XCTAssertEqual(writer.pointee.width, 602)
+        XCTAssertEqual(writer.pointee.height, 480)
+        XCTAssertEqual(writer.pointee.pitch, 2560)
+        XCTAssertEqual(nes_shm_pixel_offset(writer, 0), Int(NES_SHM_ALIGN))
+        XCTAssertEqual(nes_shm_pixel_offset(writer, 1) % Int(NES_SHM_ALIGN), 0)
+        XCTAssertEqual(nes_shm_mapped_size(writer) % Int(getpagesize()), 0)
+
+        guard let reader = nes_shm_open_posix(name) else {
+            XCTFail("posix open failed"); return
+        }
+        defer { nes_shm_close_posix(reader, name, 0) }
+
+        nes_shm_unlink_posix(name)
+        XCTAssertNil(nes_shm_open_posix(name))
+
+        let last = Int(nes_shm_buf_bytes(writer.pointee.pitch, 480)) - 1
+        nes_shm_pixels(writer, 1)[last] = 0xCD
+        XCTAssertEqual(nes_shm_pixels(reader, 1)[last], 0xCD)
+    }
+
+    func testPosixV3RejectsInvalidNamesAndDimensions() {
+        XCTAssertNil(nes_shm_create_posix("no-leading-slash", 256, 240))
+        XCTAssertNil(nes_shm_open_posix("no-leading-slash"))
+        let name = "/nw.t.\(getpid()).1"
+        defer { nes_shm_unlink_posix(name) }
+        XCTAssertNil(nes_shm_create_posix(name, 769, 480))
+        XCTAssertNil(nes_shm_create_posix(name, 256, 721))
+        XCTAssertNil(nes_shm_create_posix(name, 0, 240))
+    }
+
+    func testCopyPixelsUnpacksAlignedPitchIntoTightV2Buffer() {
+        let width: UInt32 = 602
+        let height: UInt32 = 4
+        let srcPitch = nes_shm_aligned_pitch(width)
+        let dstPitch = width * 4
+        XCTAssertGreaterThan(srcPitch, dstPitch)
+
+        var src = [UInt8](repeating: 0xEE, count: Int(srcPitch * height))
+        for y in 0..<Int(height) {
+            for x in 0..<Int(dstPitch) {
+                src[y * Int(srcPitch) + x] = UInt8((y * 31 + x) & 0xFF)
+            }
+        }
+        var dst = [UInt8](repeating: 0, count: Int(dstPitch * height))
+        src.withUnsafeBufferPointer { s in
+            dst.withUnsafeMutableBufferPointer { d in
+                nes_shm_copy_pixels(d.baseAddress, dstPitch, s.baseAddress, srcPitch, width, height)
+            }
+        }
+
+        for y in 0..<Int(height) {
+            for x in 0..<Int(dstPitch) {
+                XCTAssertEqual(dst[y * Int(dstPitch) + x], UInt8((y * 31 + x) & 0xFF))
+            }
+        }
+    }
+
     /// The sizes the app allocates textures from must match what the shim's
     /// fceux_set_video_filter emits (and nes-helper publishes) per filter.
     func testVideoFilterOutputSizes() {
