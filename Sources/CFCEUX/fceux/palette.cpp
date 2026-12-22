@@ -642,6 +642,11 @@ void FCEUI_NTSCSELTINT(void)
 	if(ntsccol_enable && GameInfo->type!=GIT_VSUNI && !PAL && GameInfo->type!=GIT_NSF){controlselect=2;controllength=360;}
 }
 
+bool FCEU_HasNTSCControlOverlay(void)
+{
+	return controllength != 0;
+}
+
 void FCEU_DrawNTSCControlBars(uint8 *XBuf)
 {
 	uint8 *XBaf;

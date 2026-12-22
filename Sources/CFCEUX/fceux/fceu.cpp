@@ -860,7 +860,8 @@ void FCEUI_Emulate(uint8 **pXBuf, int32 **SoundBuf, int32 *SoundBufSize, int ski
 		if (EmulationPaused & (EMULATIONPAUSED_PAUSED | EMULATIONPAUSED_TIMER | EMULATIONPAUSED_NETPLAY) )
 		{
 			// emulator is paused
-			memcpy(XBuf, XBackBuf, 256*256);
+			if (XBackBufValid)
+				memcpy(XBuf, XBackBuf, 256*256);
 			FCEU_PutImage();
 			*pXBuf = XBuf;
 			*SoundBuf = WaveFinal;
@@ -977,6 +978,7 @@ void ResetNES(void) {
 	// clear back baffer
 	extern uint8 *XBackBuf;
 	memset(XBackBuf, 0, 256 * 256);
+	XBackBufValid = true;
 
 	FCEU_DispMessage("Reset", 0);
 }
@@ -1120,6 +1122,7 @@ void PowerNES(void) {
 	// clear back buffer
 	extern uint8 *XBackBuf;
 	memset(XBackBuf, 0, 256 * 256);
+	XBackBufValid = true;
 
 #ifdef __WIN_DRIVER__
 	Update_RAM_Search(); // Update_RAM_Watch() is also called.

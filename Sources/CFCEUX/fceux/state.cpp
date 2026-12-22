@@ -335,6 +335,9 @@ static bool ReadStateChunks(EMUFILE* is, int32 totalsize)
 				}
 
 
+				if (ret)
+					XBackBufValid = true;
+
 				//MBG TODO - can this be moved to a better place?
 				//does it even make sense, displaying XBuf when its XBackBuf we just loaded?
 #ifdef __WIN_DRIVER__
@@ -459,10 +462,11 @@ bool FCEUSS_SaveMS(EMUFILE* outstream, int compressionLevel)
 	// save back buffer
 	{
 		extern uint8 *XBackBuf;
+		const uint8 *backBuf = XBackBufValid ? XBackBuf : XBuf;
 		uint32 size = 256 * 256;
 		os->fputc(8);
 		write32le(size, os);
-		os->fwrite((char*)XBackBuf,size);
+		os->fwrite((const char*)backBuf,size);
 		totalsize += 5 + size;
 	}
 
@@ -1152,6 +1156,11 @@ void FCEUI_LoadState(const char *fname, bool display_message)
 	{
 		loadStateFailed = 1;
 	}
+}
+
+bool FCEU_HasStateOverlay(void)
+{
+	return stateShow != 0;
 }
 
 void FCEU_DrawSaveStates(uint8 *XBuf)

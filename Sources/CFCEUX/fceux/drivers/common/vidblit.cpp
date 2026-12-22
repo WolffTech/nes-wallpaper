@@ -19,6 +19,8 @@
  */
 
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
 #include <math.h>
 #include "scalebit.h"
 #include "hq2x.h"
@@ -137,6 +139,7 @@ int InitBlitToHigh(int b, uint32 rmask, uint32 gmask, uint32 bmask, int efx, int
 		
 		if ( nes_ntsc )
 		{
+			burst_phase = 0;
 			nes_ntsc_init( nes_ntsc, &ntsc_setup, b );			
 			ntscblit = (uint8*)FCEU_dmalloc(602*257*b);
 		}
@@ -545,11 +548,11 @@ static uint8 FilterGamePixel(const uint8 *src)
 	return *src < 0x40 ? XBackBuf[src - XBuf] : *src;
 }
 
-static void DrawFilteredGui(const uint8 *src, uint8 *dest, int xr, int yr, int pitch, bool ntsc)
+static void DrawFilteredGui(const uint8 *src, uint8 *dest, int xr, int yr, int pitch, bool ntsc, int ntscScaleY = 2)
 {
 	FCEU_PROFILE_FUNC("Video filter GUI overlay");
 	const int outputWidth = ntsc ? 2 * (301 - (ClipSidesOffset ? 19 : 0)) : xr * 3;
-	const int scaleY = ntsc ? 2 : 1;
+	const int scaleY = ntsc ? ntscScaleY : 1;
 	for (int y = 0; y < yr; ++y)
 	{
 		for (int x = 0; x < xr; ++x)
@@ -904,7 +907,8 @@ void Blit8ToHigh(uint8 *src, uint8 *dest, int xr, int yr, int pitch, int xscale,
 				src += (256-xr);
 			}
 
-			DrawFilteredGui(guiSrc, dest, xr, yr, pitch, false);
+			if (XBufHasGuiOverlay)
+				DrawFilteredGui(guiSrc, dest, xr, yr, pitch, false);
 		}
 		return;
 	}
@@ -930,15 +934,18 @@ void Blit8ToHigh(uint8 *src, uint8 *dest, int xr, int yr, int pitch, int xscale,
 					//if(xr == 282) outxr = 282; //hack for windows
 					burst_phase ^= 1;
 					u8* srcD = XDBuf + (src-XBuf); // get deemphasis buffer
+					const uint8 *ntscSrc = src;
+					if (XBufHasGuiOverlay)
 					{
 						FCEU_PROFILE_FUNC("Video filter NTSC GUI input");
 						for (int row = 0; row < yr; ++row)
 							for (int col = 0; col < xr; ++col)
 								ntscInput[row * 256 + col] = FilterGamePixel(src + row * 256 + col);
+						ntscSrc = ntscInput;
 					}
 					{
 						FCEU_PROFILE_FUNC("Video filter NTSC");
-						nes_ntsc_blit( nes_ntsc, ntscInput, (unsigned char*)srcD, 256, burst_phase, xr, yr, ntscblit, (2*outxr) * Bpp );
+						nes_ntsc_blit( nes_ntsc, ntscSrc, (unsigned char*)srcD, 256, burst_phase, xr, yr, ntscblit, (2*outxr) * Bpp );
 					}
 
 					{
@@ -946,13 +953,30 @@ void Blit8ToHigh(uint8 *src, uint8 *dest, int xr, int yr, int pitch, int xscale,
 						const uint8 *in = ntscblit + (Bpp * xscale);
 						uint8 *out = dest;
 						const int in_stride = Bpp * outxr * 2;
+						const int row_bytes = Bpp * outxr * xscale;
 						const int out_stride = pitch;
-						for( int y = 0; y < yr; y++, in += in_stride, out += 2*out_stride ) {
-							memcpy(out, in, Bpp * outxr * xscale);
-							memcpy(out + out_stride, in, Bpp * outxr * xscale);
+						if (yscale == 1)
+						{
+							if (out_stride == in_stride && row_bytes == in_stride)
+							{
+								memcpy(out, in, (size_t)yr * (size_t)row_bytes);
+							}
+							else
+							{
+								for (int y = 0; y < yr; y++, in += in_stride, out += out_stride)
+									memcpy(out, in, row_bytes);
+							}
+						}
+						else
+						{
+							for( int y = 0; y < yr; y++, in += in_stride, out += 2*out_stride ) {
+								memcpy(out, in, row_bytes);
+								memcpy(out + out_stride, in, row_bytes);
+							}
 						}
 					}
-					DrawFilteredGui(src, dest, xr, yr, pitch, true);
+					if (XBufHasGuiOverlay)
+						DrawFilteredGui(src, dest, xr, yr, pitch, true, yscale);
 				} else {
 					FCEU_PROFILE_FUNC("Video blit scaled");
 					pinc=pitch-((xr*xscale)<<2);
@@ -1041,19 +1065,38 @@ void Blit8ToHigh(uint8 *src, uint8 *dest, int xr, int yr, int pitch, int xscale,
 			switch(Bpp)
 			{
 			case 4:
-				pinc=pitch-(xr<<2);
-				for(y=yr;y;y--,src+=256-xr)
+			{
+				const uint8 *deemph = XDBuf + (src - XBuf);
+				for (y = 0; y < yr; ++y)
 				{
-					for(x=xr;x;x--)
+					const uint8 *inRow = src + y * 256;
+					const uint8 *dRow = deemph + y * 256;
+					uint32 *outRow = reinterpret_cast<uint32 *>(dest + y * pitch);
+					uint64_t anyDeemph = 0;
+					if (xr == 256)
 					{
-						//THE MAIN BLITTING CODEPATH (there may be others that are important)
-						*(uint32 *)dest = _ModernDeemphColorMap<1>(src,XBuf);
-						dest+=4;
-						src++;
+						const uint64_t *d64 = reinterpret_cast<const uint64_t *>(dRow);
+						for (int i = 0; i < 32; ++i)
+							anyDeemph |= d64[i];
 					}
-					dest+=pinc;
+					else
+					{
+						anyDeemph = 1;
+					}
+					if (anyDeemph == 0)
+					{
+						const uint32 *lut = deemphTranslate[0];
+						for (x = 0; x < xr; ++x)
+							outRow[x] = lut[inRow[x]];
+					}
+					else
+					{
+						for (x = 0; x < xr; ++x)
+							outRow[x] = deemphTranslate[dRow[x]][inRow[x]];
+					}
 				}
 				break;
+			}
 			case 3:
 				pinc=pitch-(xr+xr+xr);
 				for(y=yr;y;y--,src+=256-xr)
@@ -1071,18 +1114,38 @@ void Blit8ToHigh(uint8 *src, uint8 *dest, int xr, int yr, int pitch, int xscale,
 				}
 				break;
 			case 2:
-				pinc=pitch-(xr<<1);
-				for(y=yr;y;y--,src+=256-xr)
+			{
+				const uint8 *deemph = XDBuf + (src - XBuf);
+				for (y = 0; y < yr; ++y)
 				{
-					for(x=xr;x;x--)
+					const uint8 *inRow = src + y * 256;
+					const uint8 *dRow = deemph + y * 256;
+					uint16 *outRow = reinterpret_cast<uint16 *>(dest + y * pitch);
+					uint64_t anyDeemph = 0;
+					if (xr == 256)
 					{
-						*(uint16 *)dest = _ModernDeemphColorMap<1>(src,XBuf);
-						dest+=2;
-						src++;
+						const uint64_t *d64 = reinterpret_cast<const uint64_t *>(dRow);
+						for (int i = 0; i < 32; ++i)
+							anyDeemph |= d64[i];
 					}
-					dest+=pinc;
+					else
+					{
+						anyDeemph = 1;
+					}
+					if (anyDeemph == 0)
+					{
+						const uint32 *lut = deemphTranslate[0];
+						for (x = 0; x < xr; ++x)
+							outRow[x] = (uint16)lut[inRow[x]];
+					}
+					else
+					{
+						for (x = 0; x < xr; ++x)
+							outRow[x] = (uint16)deemphTranslate[dRow[x]][inRow[x]];
+					}
 				}
 				break;
+			}
 			}
 		}
 	}

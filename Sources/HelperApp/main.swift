@@ -154,8 +154,13 @@ guard fceux_load_game(romPath) != 0 else { log("failed to load ROM: \(romPath)")
 if let moviePath {
     guard fceux_load_movie(moviePath) != 0 else { log("failed to load movie: \(moviePath)"); exit(1) }
 }
-// After load_game: the NTSC blit path requires a loaded game.
-guard fceux_set_video_filter(filter.0, filter.1) != 0 else {
+let filterConfigured: Int32
+if filter.0 == 3 {
+    filterConfigured = fceux_set_ntsc_filter(filter.1, 0)
+} else {
+    filterConfigured = fceux_set_video_filter(filter.0, filter.1)
+}
+guard filterConfigured != 0 else {
     log("failed to set video filter \(filterName)"); exit(1)
 }
 let frameWidth = Int(fceux_frame_width())

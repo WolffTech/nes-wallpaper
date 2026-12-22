@@ -39,6 +39,8 @@ void fceux_set_joypad(int pad, unsigned char buttons);
    Changes fceux_frame_width/height. Returns 1 on success, 0 on failure. */
 int fceux_set_video_filter(int specfilt, int specfilteropt);
 
+int fceux_set_ntsc_filter(int specfilteropt, int double_rows);
+
 /* Exact-emulate one frame. skip_render == 0 also performs BGRX conversion;
    nonzero skips only that conversion, without using FCEUX's approximate PPU
    frame-skip path. When converted, returns a pointer to an internal BGRX8888

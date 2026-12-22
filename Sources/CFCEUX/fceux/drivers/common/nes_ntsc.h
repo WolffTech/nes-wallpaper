@@ -4,6 +4,7 @@
 #ifndef NES_NTSC_H
 #define NES_NTSC_H
 
+#include <stdint.h>
 #include "nes_ntsc_config.h"
 
 #ifdef __cplusplus
@@ -108,7 +109,7 @@ statement in a block (unless you're using C++). */
 
 /* private */
 enum { nes_ntsc_entry_size = 128 };
-typedef unsigned long nes_ntsc_rgb_t;
+typedef uint32_t nes_ntsc_rgb_t;
 struct nes_ntsc_t {
 	nes_ntsc_rgb_t table [nes_ntsc_palette_size] [nes_ntsc_entry_size];
 };
@@ -157,7 +158,7 @@ enum { nes_ntsc_full_overscan_right = nes_ntsc_full_in_width - 256 - nes_ntsc_fu
 }
 
 /* common ntsc macros */
-#define nes_ntsc_rgb_builder    ((1L << 21) | (1 << 11) | (1 << 1))
+#define nes_ntsc_rgb_builder    ((1u << 21) | (1u << 11) | (1u << 1))
 #define nes_ntsc_clamp_mask     (nes_ntsc_rgb_builder * 3 / 2)
 #define nes_ntsc_clamp_add      (nes_ntsc_rgb_builder * 0x101)
 #define NES_NTSC_CLAMP_( io, shift ) {\

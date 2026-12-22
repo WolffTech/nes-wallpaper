@@ -11,15 +11,18 @@ public struct SaverConfiguration: Equatable {
     public let tileHeight: Int
     public let lowPowerMode: Bool
     public let shuffleDisplays: Bool
+    public let videoFilter: VideoFilter
 
     public init(columns: Int, rows: Int, tileWidth: Int, tileHeight: Int,
-                lowPowerMode: Bool, shuffleDisplays: Bool) {
+                lowPowerMode: Bool, shuffleDisplays: Bool,
+                videoFilter: VideoFilter = .none) {
         self.columns = columns
         self.rows = rows
         self.tileWidth = tileWidth
         self.tileHeight = tileHeight
         self.lowPowerMode = lowPowerMode
         self.shuffleDisplays = shuffleDisplays
+        self.videoFilter = videoFilter
     }
 }
 
@@ -132,6 +135,7 @@ public final class SaverBridge {
             lowPowerMode: configuration.lowPowerMode,
             shuffleDisplays: configuration.shuffleDisplays,
             playbackState: playbackState,
+            videoFilter: configuration.videoFilter,
             tiles: tiles)
         do {
             try SharedFrames.write(manifest, to: manifestURL)

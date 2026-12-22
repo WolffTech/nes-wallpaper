@@ -38,6 +38,16 @@ framework) are not vendored here; they are pinned to exact versions in
   `fceu.cpp` through `Sources/CFCEUX/shim/fceux_core.cpp`, which includes the
   stub first. The package excludes the standalone translation unit to avoid
   duplicate definitions.
+- 2026-12-22: `video.h`, `video.cpp`, `fceu.cpp`, `state.cpp`, and
+  `palette.cpp` track whether the current frame has GUI overlays so
+  `FCEU_PutImage` skips the 64 KB `XBuf -> XBackBuf` copy when no overlay is
+  active while preserving savestate and pause semantics.
+- 2026-12-22: `drivers/common/vidblit.cpp` replaces per-pixel
+  `_ModernDeemphColorMap<1>` on unscaled 16/32-bit blits with `deemphTranslate`
+  table lookups, skips `FilterGamePixel` and `DrawFilteredGui` passes when no
+  GUI overlay is active, and supports half-height (`yscale == 1`) NTSC output
+  without row doubling. `drivers/common/nes_ntsc.h` uses 32-bit `uint32_t` for
+  `nes_ntsc_rgb_t` to halve the NTSC lookup table size on 64-bit platforms.
 
 The shim (`Sources/CFCEUX/shim/`) implements the `FCEUD_*` driver interface headlessly
 and exposes the C API in `Sources/CFCEUX/include/fceux_c.h`.

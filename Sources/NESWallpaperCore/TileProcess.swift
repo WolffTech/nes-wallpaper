@@ -223,7 +223,7 @@ public final class TileProcess: TileFrameSource {
         if let saverMirrorPath {
             arguments += ["--saver-shm", saverMirrorPath]
         }
-        arguments += ["--rom", rom, "--filter", filter.rawValue]
+        arguments += ["--rom", rom, "--filter", filter.helperFilter.rawValue]
         if let movie {
             arguments += ["--movie", movie]
             if startFrame > 0 { arguments += ["--start-frame", String(startFrame)] }

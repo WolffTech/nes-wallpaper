@@ -165,9 +165,20 @@ final class ShmV2Tests: XCTestCase {
             XCTAssertNotNil(expected[filter])
             XCTAssertEqual(filter.outputSize.width, expected[filter]?.0, "\(filter)")
             XCTAssertEqual(filter.outputSize.height, expected[filter]?.1, "\(filter)")
-            // Every filter must fit the shm bounds.
             XCTAssertLessThanOrEqual(filter.outputSize.width, 768)
             XCTAssertLessThanOrEqual(filter.outputSize.height, 720)
+            XCTAssertLessThanOrEqual(filter.publishedSize.width, 602)
+            XCTAssertLessThanOrEqual(filter.publishedSize.height, 240)
         }
+
+        XCTAssertEqual(VideoFilter.none.publishedSize.width, 256)
+        XCTAssertEqual(VideoFilter.none.publishedSize.height, 240)
+        XCTAssertEqual(VideoFilter.hq3x.publishedSize.width, 256)
+        XCTAssertEqual(VideoFilter.hq3x.publishedSize.height, 240)
+        XCTAssertEqual(VideoFilter.hq3x.helperFilter, .none)
+        XCTAssertEqual(VideoFilter.scale3x.helperFilter, .none)
+        XCTAssertEqual(VideoFilter.ntscComposite.publishedSize.width, 602)
+        XCTAssertEqual(VideoFilter.ntscComposite.publishedSize.height, 240)
+        XCTAssertEqual(VideoFilter.ntscComposite.helperFilter, .ntscComposite)
     }
 }

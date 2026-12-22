@@ -83,12 +83,17 @@ int fceux_init(const char *base_dir) {
 	return fceux_set_video_filter(0, 0);
 }
 
-int fceux_set_video_filter(int specfilt, int specfilteropt) {
+static int configure_video_filter(int specfilt, int specfilteropt, int ntsc_double_rows) {
 	int w, h, xscale, yscale;
 	switch (specfilt) {
 	case 0: w = 256; h = 240; xscale = 1; yscale = 1; break; // none
 	case 1: case 2: w = 512; h = 480; xscale = 2; yscale = 2; break; // hq2x, scale2x
-	case 3: w = 602; h = 480; xscale = 2; yscale = 2; break; // NTSC (2 * 301)
+	case 3:
+		w = 602;
+		h = ntsc_double_rows ? 480 : 240;
+		xscale = 2;
+		yscale = ntsc_double_rows ? 2 : 1;
+		break;
 	case 4: case 5: w = 768; h = 720; xscale = 3; yscale = 3; break; // hq3x, scale3x
 	default: return 0;
 	}
@@ -104,13 +109,22 @@ int fceux_set_video_filter(int specfilt, int specfilteropt) {
 	                    specfilt, specfilteropt))
 		return 0;
 	s_blit_inited = true;
-	s_out.assign((size_t)w * h * 4, 0);
+	s_out.clear();
+	s_out.shrink_to_fit();
 	s_out_w = w;
 	s_out_h = h;
 	s_xscale = xscale;
 	s_yscale = yscale;
 	s_paletterefresh = 1;
 	return 1;
+}
+
+int fceux_set_video_filter(int specfilt, int specfilteropt) {
+	return configure_video_filter(specfilt, specfilteropt, 1);
+}
+
+int fceux_set_ntsc_filter(int specfilteropt, int double_rows) {
+	return configure_video_filter(3, specfilteropt, double_rows ? 1 : 0);
 }
 
 int fceux_load_game(const char *rom_path) {
@@ -176,7 +190,14 @@ static int emulate_frame(unsigned char *dest, int pitch, bool convert_output) {
 }
 
 const unsigned char *fceux_run_frame(int skip_render) {
-	if (!emulate_frame(s_out.data(), s_out_w * 4, skip_render == 0))
+	if (skip_render != 0) {
+		emulate_frame(nullptr, 0, false);
+		return nullptr;
+	}
+	const size_t required = (size_t)s_out_w * (size_t)s_out_h * 4u;
+	if (s_out.size() != required)
+		s_out.assign(required, 0);
+	if (!emulate_frame(s_out.data(), s_out_w * 4, true))
 		return nullptr;
 	return s_out.data();
 }
