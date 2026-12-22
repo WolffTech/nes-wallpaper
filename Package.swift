@@ -98,7 +98,7 @@ let package = Package(
         ),
         .testTarget(
             name: "NESWallpaperCoreTests",
-            dependencies: ["NESWallpaperCore", "CFCEUX", "nes-wallpaper"],
+            dependencies: ["NESWallpaperCore", "CFCEUX", "nes-wallpaper", "nes-helper"],
             path: "Tests/NESWallpaperCoreTests"
         ),
     ],
