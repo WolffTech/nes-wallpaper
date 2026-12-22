@@ -102,6 +102,7 @@ public final class WallpaperController {
     /// owns the helper and shared-memory transport.
     private var tileSpecs: [TileSpec] = []
     private var context: MetalContext?
+    private var tileTextures: TileTextureStore?
     public private(set) var desktopPresentationEnabled: Bool
     private var rotationTimer: Timer?
     private var rotationIndex = 0 // next tile to rotate, round-robin
@@ -342,16 +343,25 @@ public final class WallpaperController {
             self.context = created
             context = created
         }
+        let tileTextures: TileTextureStore
+        if let existing = self.tileTextures {
+            tileTextures = existing
+        } else {
+            let (tileWidth, tileHeight) = filter.outputSize
+            let created = try TileTextureStore(
+                context: context, count: columns * rows,
+                tileWidth: tileWidth, tileHeight: tileHeight)
+            self.tileTextures = created
+            tileTextures = created
+        }
         let window = Self.makeDesktopWindow(frame: screen.frame)
         let content = WallpaperMetalView(
             frame: NSRect(origin: .zero, size: screen.frame.size),
             device: context.device, lowPowerMode: lowPowerMode)
         window.contentView = content
 
-        let (tileWidth, tileHeight) = filter.outputSize
         let renderer = try TileGridRenderer(
-            context: context, view: content, columns: columns, rows: rows,
-            tileWidth: tileWidth, tileHeight: tileHeight)
+            textures: tileTextures, view: content, columns: columns, rows: rows)
         window.orderFront(nil)
 
         let driver = DisplayLinkDriver(controller: self, renderer: renderer)
@@ -397,6 +407,7 @@ public final class WallpaperController {
             } catch {
                 for slot in slots { removeSlot(slot) }
                 slots.removeAll()
+                tileTextures = nil
                 desktopPresentationEnabled = false
                 updatePauseState()
                 throw error
@@ -406,6 +417,7 @@ public final class WallpaperController {
             cancelTileSelection()
             for slot in slots { removeSlot(slot) }
             slots.removeAll()
+            tileTextures = nil
             desktopPresentationEnabled = false
             updatePauseState()
         }
@@ -650,6 +662,7 @@ public final class WallpaperController {
         }
         for slot in slots { removeSlot(slot) }
         slots.removeAll()
+        tileTextures = nil
         rotationTimer?.invalidate()
         rotationTimer = nil
         if let observer {
@@ -810,6 +823,7 @@ public final class WallpaperController {
                 self.writeManifest()
                 // The replacement restarts frame_count; force a re-upload so
                 // a coincidental match can't leave the old game on screen.
+                self.tileTextures?.invalidateTile(index)
                 for slot in self.slots { slot.renderer.invalidateTile(index) }
                 // Pause may have flipped while the replacement was starting.
                 if self.emulationPaused { replacement.pause() }

@@ -140,19 +140,117 @@ public final class WallpaperMetalView: NSView {
     }
 }
 
+public final class TileTextureStore {
+    public let context: MetalContext
+    public let count: Int
+    public let tileWidth: Int
+    public let tileHeight: Int
+
+    private struct Slot {
+        var uploadTexture: MTLTexture?
+        var activeTexture: MTLTexture?
+        var uploadedFrameCount: UInt32?
+        var revision: UInt64 = 0
+    }
+
+    private var slots: [Slot]
+
+    public init(context: MetalContext, count: Int,
+                tileWidth: Int, tileHeight: Int) throws {
+        guard count > 0, tileWidth > 0, tileHeight > 0 else {
+            throw WallpaperError("invalid tile texture store dimensions")
+        }
+        self.context = context
+        self.count = count
+        self.tileWidth = tileWidth
+        self.tileHeight = tileHeight
+        self.slots = Array(repeating: Slot(), count: count)
+    }
+
+    private func ensureUploadTexture(at index: Int) -> MTLTexture? {
+        if let existing = slots[index].uploadTexture { return existing }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: tileWidth, height: tileHeight,
+            mipmapped: false)
+        descriptor.usage = .shaderRead
+        guard let texture = context.device.makeTexture(descriptor: descriptor) else {
+            return nil
+        }
+        slots[index].uploadTexture = texture
+        return texture
+    }
+
+    @discardableResult
+    public func uploadIfNeeded(tile: any TileFrameSource, at index: Int) -> Bool {
+        guard slots.indices.contains(index) else { return false }
+        if let last = slots[index].uploadedFrameCount, tile.frameCount == last,
+           slots[index].activeTexture != nil {
+            return false
+        }
+        if let zeroCopy = tile.frontTexture(for: context.device) {
+            let changed = slots[index].uploadedFrameCount != zeroCopy.frameCount
+                || slots[index].activeTexture !== zeroCopy.texture
+            slots[index].activeTexture = zeroCopy.texture
+            slots[index].uploadedFrameCount = zeroCopy.frameCount
+            if changed {
+                slots[index].revision &+= 1
+            }
+            return changed
+        }
+        // replaceRegion copies synchronously from the mapped shm pointer,
+        // no intermediate buffer.
+        let uploaded = tile.withFrontBuffer { pixels, bytesPerRow -> MTLTexture? in
+            guard let texture = ensureUploadTexture(at: index) else { return nil }
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, texture.width, texture.height),
+                mipmapLevel: 0, withBytes: pixels, bytesPerRow: bytesPerRow)
+            return texture
+        }
+        guard let uploaded, let texture = uploaded.result else { return false }
+        let changed = slots[index].uploadedFrameCount != uploaded.frameCount
+            || slots[index].activeTexture !== texture
+        slots[index].activeTexture = texture
+        slots[index].uploadedFrameCount = uploaded.frameCount
+        if changed {
+            slots[index].revision &+= 1
+        }
+        return changed
+    }
+
+    public func invalidateTile(_ index: Int) {
+        guard slots.indices.contains(index),
+              slots[index].uploadedFrameCount != nil || slots[index].activeTexture != nil else {
+            return
+        }
+        slots[index].uploadedFrameCount = nil
+        slots[index].activeTexture = nil
+        slots[index].revision &+= 1
+    }
+
+    func revision(at index: Int) -> UInt64 {
+        slots[index].revision
+    }
+
+    func uploadedTexture(at index: Int) -> MTLTexture? {
+        guard slots[index].uploadedFrameCount != nil else { return nil }
+        return slots[index].activeTexture
+    }
+
+    func hasAllocatedUploadTexture(at index: Int) -> Bool {
+        slots.indices.contains(index) && slots[index].uploadTexture != nil
+    }
+}
+
 /// Renders one window's columns x rows grid. Textures are keyed by tile
 /// slot index (rotation replaces the TileProcess in a slot, never the
 /// texture: the filter — and therefore the frame size — is fixed per run).
 public final class TileGridRenderer {
     private let context: MetalContext
+    private let textures: TileTextureStore
     private let metalLayer: CAMetalLayer
     private let columns: Int
     private let rows: Int
-    private let tileWidth: Int
-    private let tileHeight: Int
-    private var uploadTextures: [MTLTexture?]
-    private var activeTextures: [MTLTexture?]
-    private var lastUploaded: [UInt32?]
+    private var presentedRevisions: [UInt64]
     private var lastDrawnSize = CGSize.zero
     private var needsPresent = false
 
@@ -183,44 +281,40 @@ public final class TileGridRenderer {
         didSet { needsPresent = needsPresent || layout != oldValue }
     }
 
-    public init(context: MetalContext, view: WallpaperMetalView,
-         columns: Int, rows: Int, tileWidth: Int, tileHeight: Int) throws {
-        guard columns > 0, rows > 0, tileWidth > 0, tileHeight > 0 else {
-            throw WallpaperError("invalid tile grid geometry")
+    public init(textures: TileTextureStore, view: WallpaperMetalView,
+                columns: Int, rows: Int) throws {
+        guard columns > 0, rows > 0, textures.count == columns * rows else {
+            throw WallpaperError("tile texture store count (\(textures.count)) does not match grid (\(columns)x\(rows))")
         }
-        self.context = context
+        guard let device = view.metalLayer.device,
+              device === textures.context.device else {
+            throw WallpaperError("metal view device does not match tile texture store device")
+        }
+        self.context = textures.context
+        self.textures = textures
         self.metalLayer = view.metalLayer
         self.columns = columns
         self.rows = rows
-        self.tileWidth = tileWidth
-        self.tileHeight = tileHeight
-        let count = columns * rows
-        self.layout = .identity(count: count)
-        self.uploadTextures = Array(repeating: nil, count: count)
-        self.activeTextures = Array(repeating: nil, count: count)
-        self.lastUploaded = Array(repeating: nil, count: count)
+        self.layout = .identity(count: columns * rows)
+        self.presentedRevisions = Array(repeating: 0, count: columns * rows)
     }
 
-    private func ensureUploadTexture(at localIndex: Int) -> MTLTexture? {
-        if let existing = uploadTextures[localIndex] { return existing }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: tileWidth, height: tileHeight,
-            mipmapped: false)
-        descriptor.usage = .shaderRead
-        guard let texture = context.device.makeTexture(descriptor: descriptor) else {
-            return nil
-        }
-        uploadTextures[localIndex] = texture
-        return texture
+    public convenience init(context: MetalContext, view: WallpaperMetalView,
+                            columns: Int, rows: Int,
+                            tileWidth: Int, tileHeight: Int) throws {
+        let store = try TileTextureStore(
+            context: context, count: columns * rows,
+            tileWidth: tileWidth, tileHeight: tileHeight)
+        try self.init(textures: store, view: view, columns: columns, rows: rows)
     }
 
     /// Rotation swapped the helper in this slot: the new process restarts
     /// frame_count, which could coincidentally match the old value, so force
     /// the next draw to re-upload.
     public func invalidateTile(_ localIndex: Int) {
-        guard lastUploaded.indices.contains(localIndex) else { return }
-        lastUploaded[localIndex] = nil
-        activeTextures[localIndex] = nil
+        guard presentedRevisions.indices.contains(localIndex) else { return }
+        textures.invalidateTile(localIndex)
+        presentedRevisions[localIndex] = 0
     }
 
     /// Aspect-fit a texture centered in `cell`, both in drawable pixels.
@@ -237,34 +331,28 @@ public final class TileGridRenderer {
 
     /// Upload changed tiles and draw the grid. `tiles` is the controller's
     /// full tile array; `range` selects this window's slice.
-    public func draw(tiles: [any TileFrameSource], range: Range<Int>) {
-        for (local, index) in range.enumerated() {
-            guard index < tiles.count, local < activeTextures.count else { break }
-            let tile = tiles[index]
-            if let last = lastUploaded[local], tile.frameCount == last,
-               activeTextures[local] != nil {
-                continue
-            }
-            if let zeroCopy = tile.frontTexture(for: context.device) {
-                if lastUploaded[local] != zeroCopy.frameCount
-                    || activeTextures[local] !== zeroCopy.texture
-                {
-                    needsPresent = true
-                }
-                activeTextures[local] = zeroCopy.texture
-                lastUploaded[local] = zeroCopy.frameCount
-            } else if let texture = ensureUploadTexture(at: local) {
-                let uploaded = tile.withFrontBuffer { pixels, bytesPerRow in
-                    texture.replace(
-                        region: MTLRegionMake2D(0, 0, texture.width, texture.height),
-                        mipmapLevel: 0, withBytes: pixels, bytesPerRow: bytesPerRow)
-                }
-                if let uploaded {
-                    needsPresent = lastUploaded[local] != uploaded.frameCount
-                        || activeTextures[local] !== texture
-                        || needsPresent
-                    activeTextures[local] = texture
-                    lastUploaded[local] = uploaded.frameCount
+    @discardableResult
+    public func draw(tiles: [any TileFrameSource], range: Range<Int>) -> Bool {
+        let activeFullscreen: (local: Int, index: Int)?
+        if let fullscreen = fullscreenTile, range.contains(fullscreen),
+           fullscreen < tiles.count {
+            let local = fullscreen - range.lowerBound
+            activeFullscreen = local < textures.count ? (local, fullscreen) : nil
+        } else {
+            activeFullscreen = nil
+        }
+
+        var hasStaleTiles = false
+        if let fullscreen = activeFullscreen {
+            textures.uploadIfNeeded(tile: tiles[fullscreen.index], at: fullscreen.local)
+            hasStaleTiles = presentedRevisions[fullscreen.local]
+                != textures.revision(at: fullscreen.local)
+        } else {
+            for (local, index) in range.enumerated() {
+                guard local < textures.count, index < tiles.count else { break }
+                textures.uploadIfNeeded(tile: tiles[index], at: local)
+                if presentedRevisions[local] != textures.revision(at: local) {
+                    hasStaleTiles = true
                 }
             }
         }
@@ -273,18 +361,22 @@ public final class TileGridRenderer {
         // the last CAMetalLayer contents instead of acquiring and presenting
         // an identical full-screen drawable. A resize still forces a draw.
         let drawableSize = metalLayer.drawableSize
-        guard needsPresent || drawableSize != lastDrawnSize else { return }
+        guard needsPresent || hasStaleTiles || drawableSize != lastDrawnSize else {
+            return false
+        }
         // Keep needsPresent set until a command buffer is committed, so a
         // temporarily starved CAMetalLayer cannot permanently drop an update.
-        guard let drawable = metalLayer.nextDrawable() else { return }
-        guard let commandBuffer = context.queue.makeCommandBuffer() else { return }
+        guard let drawable = metalLayer.nextDrawable() else { return false }
+        guard let commandBuffer = context.queue.makeCommandBuffer() else { return false }
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+            return false
+        }
         encoder.setRenderPipelineState(context.pipeline)
         encoder.setFragmentSamplerState(context.sampler, index: 0)
 
@@ -308,13 +400,11 @@ public final class TileGridRenderer {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
 
-        if let fullscreen = fullscreenTile, range.contains(fullscreen),
-           fullscreen < tiles.count {
+        if let fullscreen = activeFullscreen {
             // Takeover fullscreen: only the played tile, filling the window;
             // the cleared pass provides the letterbox bars. An unpublished
             // tile stays black, as it would in the grid.
-            let local = fullscreen - range.lowerBound
-            if local < activeTextures.count, let texture = activeTextures[local] {
+            if let texture = textures.uploadedTexture(at: fullscreen.local) {
                 drawQuad(texture: texture,
                          in: CGRect(x: 0, y: 0,
                                     width: drawableWidth, height: drawableHeight),
@@ -323,14 +413,14 @@ public final class TileGridRenderer {
         } else {
             let cellWidth = drawableWidth / CGFloat(columns)
             let cellHeight = drawableHeight / CGFloat(rows)
-            let tileCount = activeTextures.count
+            let tileCount = textures.count
             let layout = self.layout.count == tileCount
                 ? self.layout : .identity(count: tileCount)
             for cell in 0..<tileCount {
                 let local = layout.tile(atCell: cell)
                 let index = range.lowerBound + local
                 guard local < range.count, index < tiles.count,
-                      let texture = activeTextures[local] else { continue }
+                      let texture = textures.uploadedTexture(at: local) else { continue }
                 let col = cell % columns
                 let row = cell / columns
                 let cell = CGRect(x: CGFloat(col) * cellWidth,
@@ -348,7 +438,17 @@ public final class TileGridRenderer {
         encoder.endEncoding()
         commandBuffer.present(drawable)
         commandBuffer.commit()
+
+        if let fullscreen = activeFullscreen {
+            presentedRevisions[fullscreen.local] = textures.revision(at: fullscreen.local)
+        } else {
+            for (local, index) in range.enumerated() {
+                guard local < textures.count, index < tiles.count else { break }
+                presentedRevisions[local] = textures.revision(at: local)
+            }
+        }
         lastDrawnSize = drawableSize
         needsPresent = false
+        return true
     }
 }
