@@ -16,17 +16,21 @@ public enum SharedFrames {
     /// Frame file for one helper. The owning app's pid is embedded so stale
     /// files from a crashed app can be identified and reclaimed.
     public static func tileURL(pid: pid_t, counter: Int) -> URL {
-        tilesDirectory.appendingPathComponent("nes.\(pid).\(counter).frame")
+        tileURL(in: tilesDirectory, pid: pid, counter: counter)
+    }
+
+    static func tileURL(in directory: URL, pid: pid_t, counter: Int) -> URL {
+        directory.appendingPathComponent("nes.\(pid).\(counter).frame")
     }
 
     /// Create the tiles directory and remove frame files left behind by app
     /// instances that are no longer running. Live files are untouched: a
     /// second app instance (e.g. a dev build) keeps its tiles.
-    public static func prepareTilesDirectory() throws {
+    public static func prepareTilesDirectory(at directory: URL = tilesDirectory) throws {
         let fm = FileManager.default
-        try fm.createDirectory(at: tilesDirectory, withIntermediateDirectories: true)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let entries = (try? fm.contentsOfDirectory(
-            at: tilesDirectory, includingPropertiesForKeys: nil)) ?? []
+            at: directory, includingPropertiesForKeys: nil)) ?? []
         for entry in entries {
             guard let pid = ownerPid(of: entry.lastPathComponent) else { continue }
             // kill(pid, 0) probes liveness; ESRCH means the owner is gone.
