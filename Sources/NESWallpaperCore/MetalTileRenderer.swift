@@ -6,8 +6,9 @@ import Metal
 import QuartzCore
 
 // Metal compositing for the wallpaper grid: one CAMetalLayer per desktop
-// window, one texture per tile uploaded straight from the helper's shared
-// memory, drawn as aspect-fit quads in a single render pass per frame.
+// window, sampling zero-copy shared-memory textures when available (falling
+// back to per-tile texture uploads), drawn as aspect-fit quads in a single
+// render pass per frame.
 
 /// The shader is embedded as a string and compiled at startup: SwiftPM
 /// resource bundles would complicate Scripts/make-app.sh (which ships bare
@@ -147,7 +148,10 @@ public final class TileGridRenderer {
     private let metalLayer: CAMetalLayer
     private let columns: Int
     private let rows: Int
-    private let textures: [MTLTexture]
+    private let tileWidth: Int
+    private let tileHeight: Int
+    private var uploadTextures: [MTLTexture?]
+    private var activeTextures: [MTLTexture?]
     private var lastUploaded: [UInt32?]
     private var lastDrawnSize = CGSize.zero
     private var needsPresent = false
@@ -181,25 +185,33 @@ public final class TileGridRenderer {
 
     public init(context: MetalContext, view: WallpaperMetalView,
          columns: Int, rows: Int, tileWidth: Int, tileHeight: Int) throws {
+        guard columns > 0, rows > 0, tileWidth > 0, tileHeight > 0 else {
+            throw WallpaperError("invalid tile grid geometry")
+        }
         self.context = context
         self.metalLayer = view.metalLayer
         self.columns = columns
         self.rows = rows
-        self.layout = .identity(count: columns * rows)
+        self.tileWidth = tileWidth
+        self.tileHeight = tileHeight
+        let count = columns * rows
+        self.layout = .identity(count: count)
+        self.uploadTextures = Array(repeating: nil, count: count)
+        self.activeTextures = Array(repeating: nil, count: count)
+        self.lastUploaded = Array(repeating: nil, count: count)
+    }
 
+    private func ensureUploadTexture(at localIndex: Int) -> MTLTexture? {
+        if let existing = uploadTextures[localIndex] { return existing }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: tileWidth, height: tileHeight,
             mipmapped: false)
         descriptor.usage = .shaderRead
-        var textures: [MTLTexture] = []
-        for _ in 0..<(columns * rows) {
-            guard let texture = context.device.makeTexture(descriptor: descriptor) else {
-                throw WallpaperError("failed to allocate tile texture")
-            }
-            textures.append(texture)
+        guard let texture = context.device.makeTexture(descriptor: descriptor) else {
+            return nil
         }
-        self.textures = textures
-        self.lastUploaded = Array(repeating: nil, count: columns * rows)
+        uploadTextures[localIndex] = texture
+        return texture
     }
 
     /// Rotation swapped the helper in this slot: the new process restarts
@@ -208,6 +220,7 @@ public final class TileGridRenderer {
     public func invalidateTile(_ localIndex: Int) {
         guard lastUploaded.indices.contains(localIndex) else { return }
         lastUploaded[localIndex] = nil
+        activeTextures[localIndex] = nil
     }
 
     /// Aspect-fit a texture centered in `cell`, both in drawable pixels.
@@ -225,22 +238,34 @@ public final class TileGridRenderer {
     /// Upload changed tiles and draw the grid. `tiles` is the controller's
     /// full tile array; `range` selects this window's slice.
     public func draw(tiles: [any TileFrameSource], range: Range<Int>) {
-        // Upload pass, before acquiring a drawable: replaceRegion copies
-        // synchronously from the mapped shm pointer, no intermediate buffer.
         for (local, index) in range.enumerated() {
-            guard index < tiles.count else { break }
+            guard index < tiles.count, local < activeTextures.count else { break }
             let tile = tiles[index]
-            if let last = lastUploaded[local], tile.frameCount == last { continue }
-            let texture = textures[local]
-            let uploaded = tile.withFrontBuffer { pixels, bytesPerRow in
-                texture.replace(
-                    region: MTLRegionMake2D(0, 0, texture.width, texture.height),
-                    mipmapLevel: 0, withBytes: pixels, bytesPerRow: bytesPerRow)
+            if let last = lastUploaded[local], tile.frameCount == last,
+               activeTextures[local] != nil {
+                continue
             }
-            if let uploaded {
-                needsPresent = lastUploaded[local] != uploaded.frameCount
-                    || needsPresent
-                lastUploaded[local] = uploaded.frameCount
+            if let zeroCopy = tile.frontTexture(for: context.device) {
+                if lastUploaded[local] != zeroCopy.frameCount
+                    || activeTextures[local] !== zeroCopy.texture
+                {
+                    needsPresent = true
+                }
+                activeTextures[local] = zeroCopy.texture
+                lastUploaded[local] = zeroCopy.frameCount
+            } else if let texture = ensureUploadTexture(at: local) {
+                let uploaded = tile.withFrontBuffer { pixels, bytesPerRow in
+                    texture.replace(
+                        region: MTLRegionMake2D(0, 0, texture.width, texture.height),
+                        mipmapLevel: 0, withBytes: pixels, bytesPerRow: bytesPerRow)
+                }
+                if let uploaded {
+                    needsPresent = lastUploaded[local] != uploaded.frameCount
+                        || activeTextures[local] !== texture
+                        || needsPresent
+                    activeTextures[local] = texture
+                    lastUploaded[local] = uploaded.frameCount
+                }
             }
         }
 
@@ -289,8 +314,8 @@ public final class TileGridRenderer {
             // the cleared pass provides the letterbox bars. An unpublished
             // tile stays black, as it would in the grid.
             let local = fullscreen - range.lowerBound
-            if lastUploaded[local] != nil {
-                drawQuad(texture: textures[local],
+            if local < activeTextures.count, let texture = activeTextures[local] {
+                drawQuad(texture: texture,
                          in: CGRect(x: 0, y: 0,
                                     width: drawableWidth, height: drawableHeight),
                          brightness: 1)
@@ -298,13 +323,14 @@ public final class TileGridRenderer {
         } else {
             let cellWidth = drawableWidth / CGFloat(columns)
             let cellHeight = drawableHeight / CGFloat(rows)
-            let layout = self.layout.count == textures.count
-                ? self.layout : .identity(count: textures.count)
-            for cell in 0..<textures.count {
+            let tileCount = activeTextures.count
+            let layout = self.layout.count == tileCount
+                ? self.layout : .identity(count: tileCount)
+            for cell in 0..<tileCount {
                 let local = layout.tile(atCell: cell)
                 let index = range.lowerBound + local
                 guard local < range.count, index < tiles.count,
-                      lastUploaded[local] != nil else { continue }
+                      let texture = activeTextures[local] else { continue }
                 let col = cell % columns
                 let row = cell / columns
                 let cell = CGRect(x: CGFloat(col) * cellWidth,
@@ -315,7 +341,7 @@ public final class TileGridRenderer {
                 case .none: brightness = 1
                 case .spotlight(let tile): brightness = tile == index ? 1 : 0.35
                 }
-                drawQuad(texture: textures[local], in: cell, brightness: brightness)
+                drawQuad(texture: texture, in: cell, brightness: brightness)
             }
         }
 
