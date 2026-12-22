@@ -29,9 +29,12 @@ public struct MovieInstaller {
     }
 
     private let client: TASVideosClient
+    private let cache: ContentLibraryCache?
 
-    public init(transport: HTTPTransport = URLSession.shared) {
+    public init(transport: HTTPTransport = URLSession.shared,
+                cache: ContentLibraryCache? = nil) {
         client = TASVideosClient(transport: transport)
+        self.cache = cache
     }
 
     /// Download → extract → write `moviesDir/<movieFileName>` (overwriting, so
@@ -53,7 +56,7 @@ public struct MovieInstaller {
         }
         let header = FM2Header.parse(data: extracted.data)
         let hasROM = !header.romChecksum.isEmpty
-            && Self.romChecksums(in: romsDir).contains(header.romChecksum)
+            && Self.romChecksums(in: romsDir, cache: cache).contains(header.romChecksum)
         return hasROM ? .ready(movieURL: movieURL) : .missingROM(movieURL: movieURL)
     }
 
@@ -97,9 +100,23 @@ public struct MovieInstaller {
     }
 
     /// Checksums of every valid iNES ROM in the folder.
-    static func romChecksums(in romsDir: URL) -> Set<Data> {
-        Set(ContentLibrary.files(in: romsDir, extension: "nes")
-            .compactMap(ContentLibrary.romChecksum))
+    static func romChecksums(in romsDir: URL, cache: ContentLibraryCache? = nil) -> Set<Data> {
+        let romURLs = ContentLibrary.files(in: romsDir, extension: "nes")
+        var checksums: Set<Data> = []
+        for romURL in romURLs {
+            let checksum: Data?
+            if let cache {
+                checksum = cache.romChecksum(for: romURL, compute: ContentLibrary.romChecksum)
+            } else {
+                checksum = ContentLibrary.romChecksum(romURL)
+            }
+            if let checksum { checksums.insert(checksum) }
+        }
+        if let cache {
+            cache.pruneMissingROMs(in: romsDir, keeping: romURLs)
+            cache.flush()
+        }
+        return checksums
     }
 
     /// Names of the FM2 files already in the movies folder, for marking

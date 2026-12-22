@@ -412,4 +412,103 @@ final class ContentLibraryTests: XCTestCase {
         }
         XCTAssertTrue(sawBeyondUnanchoredCap)
     }
+
+    func testMetadataCachePersistsAndSkipsRecomputeOnUnchangedFiles() throws {
+        let rom = try writeROM(named: "cached.nes", seed: 51)
+        _ = try writeFM2(
+            named: "cached.fm2",
+            checksumLine: Self.base64Line(rom.checksum),
+            frames: 12)
+        try Data("XXXX000000000000".utf8).write(to: romsDir.appendingPathComponent("invalid.nes"))
+
+        let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
+        let cache1 = ContentLibraryCache(directory: cacheDir)
+        let library1 = ContentLibrary(romsDir: romsDir, moviesDir: moviesDir, cache: cache1)
+        XCTAssertEqual(library1.matches.count, 1)
+        XCTAssertEqual(cache1.missCount, 3)
+        XCTAssertEqual(cache1.hitCount, 0)
+
+        let cache2 = ContentLibraryCache(directory: cacheDir)
+        let library2 = ContentLibrary(romsDir: romsDir, moviesDir: moviesDir, cache: cache2)
+        XCTAssertEqual(library2.matches.count, 1)
+        XCTAssertEqual(library2.matches.first?.romURL, library1.matches.first?.romURL)
+        XCTAssertEqual(library2.matches.first?.movieURL, library1.matches.first?.movieURL)
+        XCTAssertEqual(library2.matches.first?.frameCount, 12)
+        XCTAssertEqual(cache2.hitCount, 3)
+        XCTAssertEqual(cache2.missCount, 0)
+    }
+
+    func testMetadataCacheInvalidatesWhenROMOrMovieChanges() throws {
+        let rom = try writeROM(named: "mutable.nes", seed: 61)
+        let movie = try writeFM2(
+            named: "mutable.fm2",
+            checksumLine: Self.base64Line(rom.checksum),
+            frames: 10)
+
+        let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
+        let cache1 = ContentLibraryCache(directory: cacheDir)
+        let library1 = ContentLibrary(romsDir: romsDir, moviesDir: moviesDir, cache: cache1)
+        XCTAssertEqual(library1.matches.first?.frameCount, 10)
+
+        let updatedROM = makeROMData(seed: 62)
+        let updatedChecksum = checksum(of: updatedROM)
+        try updatedROM.write(to: rom.url)
+        let updatedFM2 = Fixtures.fm2Text(
+            checksumLine: Self.base64Line(updatedChecksum), frames: 25)
+        try updatedFM2.write(to: movie, atomically: true, encoding: .utf8)
+
+        let futureDate = Date(timeIntervalSinceNow: 5)
+        try FileManager.default.setAttributes(
+            [.modificationDate: futureDate], ofItemAtPath: rom.url.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: futureDate], ofItemAtPath: movie.path)
+
+        let cache2 = ContentLibraryCache(directory: cacheDir)
+        let library2 = ContentLibrary(romsDir: romsDir, moviesDir: moviesDir, cache: cache2)
+        XCTAssertEqual(library2.matches.count, 1)
+        XCTAssertEqual(library2.matches.first?.frameCount, 25)
+        XCTAssertEqual(cache2.missCount, 2)
+        XCTAssertEqual(cache2.hitCount, 0)
+    }
+
+    func testMetadataCacheRecoversFromCorruptFile() throws {
+        let rom = try writeROM(named: "recover.nes", seed: 71)
+        _ = try writeFM2(
+            named: "recover.fm2",
+            checksumLine: Self.base64Line(rom.checksum),
+            frames: 8)
+
+        let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try Data("{not valid json".utf8).write(
+            to: cacheDir.appendingPathComponent("content-library-cache.json"))
+
+        let cache1 = ContentLibraryCache(directory: cacheDir)
+        let library1 = ContentLibrary(romsDir: romsDir, moviesDir: moviesDir, cache: cache1)
+        XCTAssertEqual(library1.matches.count, 1)
+        XCTAssertEqual(cache1.missCount, 2)
+
+        let cache2 = ContentLibraryCache(directory: cacheDir)
+        let library2 = ContentLibrary(romsDir: romsDir, moviesDir: moviesDir, cache: cache2)
+        XCTAssertEqual(library2.matches.count, 1)
+        XCTAssertEqual(cache2.hitCount, 2)
+        XCTAssertEqual(cache2.missCount, 0)
+    }
+
+    func testMovieInstallerRomChecksumsUsesCache() throws {
+        let rom = try writeROM(named: "installer.nes", seed: 81)
+        let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
+
+        let cache1 = ContentLibraryCache(directory: cacheDir)
+        let checksums1 = MovieInstaller.romChecksums(in: romsDir, cache: cache1)
+        XCTAssertEqual(checksums1, [rom.checksum])
+        XCTAssertEqual(cache1.missCount, 1)
+        XCTAssertEqual(cache1.hitCount, 0)
+
+        let cache2 = ContentLibraryCache(directory: cacheDir)
+        let checksums2 = MovieInstaller.romChecksums(in: romsDir, cache: cache2)
+        XCTAssertEqual(checksums2, [rom.checksum])
+        XCTAssertEqual(cache2.hitCount, 1)
+        XCTAssertEqual(cache2.missCount, 0)
+    }
 }
