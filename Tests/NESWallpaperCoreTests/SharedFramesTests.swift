@@ -34,6 +34,7 @@ final class SharedFramesTests: XCTestCase {
             pid: 4242, columns: 3, rows: 2, tileWidth: 256, tileHeight: 240,
             heartbeatPort: 50000, lowPowerMode: true,
             shuffleDisplays: true, playbackState: .active,
+            videoFilter: .hq3x,
             tiles: ["/a.frame", "/b.frame"])
         try SharedFrames.write(manifest, to: url)
         XCTAssertEqual(SharedFrames.readManifest(from: url), manifest)
@@ -52,6 +53,7 @@ final class SharedFramesTests: XCTestCase {
         XCTAssertNil(manifest.lowPowerMode)
         XCTAssertNil(manifest.shuffleDisplays)
         XCTAssertNil(manifest.playbackState)
+        XCTAssertNil(manifest.videoFilter)
     }
 
     func testManifestReadRejectsMissingOrGarbage() throws {

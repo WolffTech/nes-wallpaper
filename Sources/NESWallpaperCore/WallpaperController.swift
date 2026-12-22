@@ -240,10 +240,11 @@ public final class WallpaperController {
 
         let saverConfiguration = SaverConfiguration(
             columns: columns, rows: rows,
-            tileWidth: filter.outputSize.width,
-            tileHeight: filter.outputSize.height,
+            tileWidth: filter.publishedSize.width,
+            tileHeight: filter.publishedSize.height,
             lowPowerMode: lowPowerMode,
-            shuffleDisplays: shuffleDisplays)
+            shuffleDisplays: shuffleDisplays,
+            videoFilter: filter)
         if let saverBridge {
             self.saverBridge = saverBridge
             self.ownsSaverBridge = false
@@ -347,10 +348,11 @@ public final class WallpaperController {
         if let existing = self.tileTextures {
             tileTextures = existing
         } else {
-            let (tileWidth, tileHeight) = filter.outputSize
+            let (tileWidth, tileHeight) = filter.publishedSize
             let created = try TileTextureStore(
                 context: context, count: columns * rows,
-                tileWidth: tileWidth, tileHeight: tileHeight)
+                tileWidth: tileWidth, tileHeight: tileHeight,
+                filter: filter)
             self.tileTextures = created
             tileTextures = created
         }
@@ -639,10 +641,11 @@ public final class WallpaperController {
     private func writeManifest() {
         saverBridge.updateConfiguration(SaverConfiguration(
             columns: columns, rows: rows,
-            tileWidth: filter.outputSize.width,
-            tileHeight: filter.outputSize.height,
+            tileWidth: filter.publishedSize.width,
+            tileHeight: filter.publishedSize.height,
             lowPowerMode: lowPowerMode,
-            shuffleDisplays: shuffleDisplays))
+            shuffleDisplays: shuffleDisplays,
+            videoFilter: filter))
         if saverBridge.saverActive {
             saverBridge.publish(tiles: tiles.map { $0.saverMirrorPath ?? "" })
             saverMirrorsPublished = true
@@ -685,7 +688,7 @@ public final class WallpaperController {
     deinit { shutdown() }
 
     private func attachStartupTile(_ tile: TileProcess) {
-        let expectedSize = filter.outputSize
+        let expectedSize = filter.publishedSize
         let expectedFilter = filter.rawValue
         startupQueue.async {
             switch tile.openSharedMemory(expectedSize: expectedSize) {
@@ -767,7 +770,7 @@ public final class WallpaperController {
             return
         }
 
-        let expectedSize = filter.outputSize
+        let expectedSize = filter.publishedSize
         let expectedFilter = filter.rawValue
         let rotationQueue = self.rotationQueue
         rotationQueue.async { [weak self] in

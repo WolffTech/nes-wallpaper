@@ -87,6 +87,7 @@ public enum SharedFrames {
         /// Optional so previously installed saver bundles and manifests stay
         /// compatible while the app reports cold-start and error states.
         public let playbackState: PlaybackState?
+        public let videoFilter: VideoFilter?
         public let tiles: [String]
 
         public init(pid: Int32, columns: Int, rows: Int,
@@ -94,6 +95,7 @@ public enum SharedFrames {
                     heartbeatPort: Int, lowPowerMode: Bool = false,
                     shuffleDisplays: Bool = false,
                     playbackState: PlaybackState? = nil,
+                    videoFilter: VideoFilter? = nil,
                     tiles: [String]) {
             self.version = 1
             self.pid = pid
@@ -105,6 +107,7 @@ public enum SharedFrames {
             self.lowPowerMode = lowPowerMode
             self.shuffleDisplays = shuffleDisplays
             self.playbackState = playbackState
+            self.videoFilter = videoFilter
             self.tiles = tiles
         }
     }

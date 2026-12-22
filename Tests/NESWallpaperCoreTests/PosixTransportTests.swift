@@ -59,7 +59,7 @@ final class PosixTransportTests: XCTestCase {
 
         let size = try XCTUnwrap(tile.frameSize)
         XCTAssertEqual(size.width, 602)
-        XCTAssertEqual(size.height, 480)
+        XCTAssertEqual(size.height, 240)
 
         tile.enableSaverMirror(path: mirrorPath)
         XCTAssertTrue(waitUntil(timeout: 5) {
@@ -68,7 +68,7 @@ final class PosixTransportTests: XCTestCase {
 
         let mapped = try XCTUnwrap(MappedTile(path: mirrorPath))
         XCTAssertEqual(mapped.frameSize.width, 602)
-        XCTAssertEqual(mapped.frameSize.height, 480)
+        XCTAssertEqual(mapped.frameSize.height, 240)
         XCTAssertTrue(waitUntil(timeout: 5) { mapped.frameCount > 0 })
 
         tile.pause()
@@ -82,7 +82,7 @@ final class PosixTransportTests: XCTestCase {
             XCTAssertTrue(tile.isZeroCopyActive)
             XCTAssertEqual(zeroCopy.frameCount, frozenCount)
             XCTAssertEqual(zeroCopy.texture.width, 602)
-            XCTAssertEqual(zeroCopy.texture.height, 480)
+            XCTAssertEqual(zeroCopy.texture.height, 240)
             XCTAssertEqual(zeroCopy.texture.pixelFormat, .bgra8Unorm)
 
             let sampleResult = try sampleTopLeftPixel(device: device, texture: zeroCopy.texture)
@@ -94,11 +94,11 @@ final class PosixTransportTests: XCTestCase {
         }
 
         let posixRows = try XCTUnwrap(tile.withFrontBuffer { pixels, bytesPerRow -> Data in
-            extractTightRows(pixels: pixels, bytesPerRow: bytesPerRow, width: 602, height: 480)
+            extractTightRows(pixels: pixels, bytesPerRow: bytesPerRow, width: 602, height: 240)
         }).result
         let saverRows = try XCTUnwrap(mapped.withFrontBuffer { pixels, bytesPerRow -> Data in
             XCTAssertEqual(bytesPerRow, 602 * 4)
-            return Data(bytes: pixels, count: bytesPerRow * 480)
+            return Data(bytes: pixels, count: bytesPerRow * 240)
         }).result
         XCTAssertEqual(saverRows, posixRows)
 

@@ -431,10 +431,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     {
         SaverConfiguration(
             columns: settings.columns, rows: settings.rows,
-            tileWidth: settings.videoFilter.outputSize.width,
-            tileHeight: settings.videoFilter.outputSize.height,
+            tileWidth: settings.videoFilter.publishedSize.width,
+            tileHeight: settings.videoFilter.publishedSize.height,
             lowPowerMode: settings.lowPowerMode,
-            shuffleDisplays: settings.shuffleDisplays)
+            shuffleDisplays: settings.shuffleDisplays,
+            videoFilter: settings.videoFilter)
     }
 
     private func reconcilePlayback(interactive: Bool) {

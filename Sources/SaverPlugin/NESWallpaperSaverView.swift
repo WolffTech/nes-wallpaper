@@ -25,7 +25,7 @@ public final class NESWallpaperSaverView: ScreenSaverView {
     private var renderer: TileGridRenderer?
     private var tiles: [any TileFrameSource] = []
     private var tilePaths: [String] = []
-    private var gridShape: (columns: Int, rows: Int, width: Int, height: Int)?
+    private var gridShape: (columns: Int, rows: Int, width: Int, height: Int, filter: VideoFilter)?
     /// Whether the renderer currently has a shuffled layout. Each display
     /// gets its own saver instance, so each shuffles independently.
     private var layoutShuffled = false
@@ -187,9 +187,10 @@ public final class NESWallpaperSaverView: ScreenSaverView {
         }
         statusLabel.isHidden = true
 
+        let filter = manifest.videoFilter ?? .none
         let shape = (manifest.columns, manifest.rows,
-                     manifest.tileWidth, manifest.tileHeight)
-        if renderer == nil || gridShape ?? (0, 0, 0, 0) != shape {
+                     manifest.tileWidth, manifest.tileHeight, filter)
+        if renderer == nil || gridShape ?? (0, 0, 0, 0, .none) != shape {
             rebuildRenderer(manifest: manifest)
         }
         guard let renderer else { return }
@@ -232,13 +233,15 @@ public final class NESWallpaperSaverView: ScreenSaverView {
                 lowPowerMode: manifest.lowPowerMode ?? false)
             view.autoresizingMask = [.width, .height]
             addSubview(view, positioned: .below, relativeTo: statusLabel)
+            let filter = manifest.videoFilter ?? .none
             renderer = try TileGridRenderer(
                 context: context, view: view,
                 columns: manifest.columns, rows: manifest.rows,
-                tileWidth: manifest.tileWidth, tileHeight: manifest.tileHeight)
+                tileWidth: manifest.tileWidth, tileHeight: manifest.tileHeight,
+                filter: filter)
             metalView = view
             gridShape = (manifest.columns, manifest.rows,
-                         manifest.tileWidth, manifest.tileHeight)
+                         manifest.tileWidth, manifest.tileHeight, filter)
             let slots = manifest.columns * manifest.rows
             tiles = Array(repeating: EmptyTile(), count: slots)
             tilePaths = Array(repeating: "", count: slots)
