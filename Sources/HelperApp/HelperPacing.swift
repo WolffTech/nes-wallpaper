@@ -30,8 +30,8 @@ enum HelperQoSPhase: Equatable {
 
     var qosClass: qos_class_t {
         switch self {
-        case .fastForward: QOS_CLASS_BACKGROUND
-        case .playback: QOS_CLASS_UTILITY
+        case .fastForward: QOS_CLASS_UTILITY
+        case .playback: QOS_CLASS_USER_INITIATED
         case .liveInput: QOS_CLASS_USER_INTERACTIVE
         }
     }

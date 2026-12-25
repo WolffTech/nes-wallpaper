@@ -139,6 +139,40 @@ final class HelperTakeoverTests: XCTestCase {
                       "release in low power mode did not restart movie")
     }
 
+    func testPublishRateMatchesPowerMode() throws {
+        try XCTSkipUnless(
+            FileManager.default.isExecutableFile(atPath: helperURL.path),
+            "nes-helper not built next to the test bundle")
+
+        let shmName = NSTemporaryDirectory() + "nes.rate.\(getpid()).frame"
+        defer { unlink(shmName) }
+
+        let tile = try TileProcess(
+            helper: helperURL, shmName: shmName,
+            rom: testDataDirectory.appendingPathComponent("nestest.nes").path,
+            movie: testDataDirectory.appendingPathComponent("nestest.fm2").path,
+            loop: true)
+        defer { tile.terminate() }
+
+        XCTAssertTrue(tile.openSharedMemory(timeout: 10), "helper never published")
+        XCTAssertTrue(waitUntil(timeout: 5) { tile.frameCount >= 5 },
+                      "playback never advanced")
+
+        func publishedFramesPerSecond() -> Double {
+            let startCount = tile.frameCount
+            let start = DispatchTime.now().uptimeNanoseconds
+            usleep(2_000_000)
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            return Double(tile.frameCount &- startCount) * 1_000_000_000 / Double(elapsed)
+        }
+
+        XCTAssertEqual(publishedFramesPerSecond(), 60, accuracy: 8)
+
+        tile.setLowPowerMode(true)
+        usleep(200_000)
+        XCTAssertEqual(publishedFramesPerSecond(), 30, accuracy: 4)
+    }
+
     func testFastForwardJumpsToNearestAnchor() throws {
         try XCTSkipUnless(
             FileManager.default.isExecutableFile(atPath: helperURL.path),
