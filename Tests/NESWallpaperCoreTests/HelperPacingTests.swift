@@ -20,8 +20,8 @@ final class HelperPacingTests: XCTestCase {
     }
 
     func testQoSPhasesMapToExpectedClasses() {
-        XCTAssertEqual(HelperQoSPhase.fastForward.qosClass, QOS_CLASS_BACKGROUND)
-        XCTAssertEqual(HelperQoSPhase.playback.qosClass, QOS_CLASS_UTILITY)
+        XCTAssertEqual(HelperQoSPhase.fastForward.qosClass, QOS_CLASS_UTILITY)
+        XCTAssertEqual(HelperQoSPhase.playback.qosClass, QOS_CLASS_USER_INITIATED)
         XCTAssertEqual(HelperQoSPhase.liveInput.qosClass, QOS_CLASS_USER_INTERACTIVE)
         XCTAssertEqual(HelperQoSPhase(liveInputActive: false), .playback)
         XCTAssertEqual(HelperQoSPhase(liveInputActive: true), .liveInput)
