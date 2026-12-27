@@ -140,6 +140,9 @@ final class HelperTakeoverTests: XCTestCase {
     }
 
     func testPublishRateMatchesPowerMode() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
+            "Playback runs below real time on GitHub Actions; run this test locally")
         try XCTSkipUnless(
             FileManager.default.isExecutableFile(atPath: helperURL.path),
             "nes-helper not built next to the test bundle")
