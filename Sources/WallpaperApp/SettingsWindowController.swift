@@ -96,12 +96,19 @@ final class LoginItemModel: ObservableObject {
     }
 }
 
+enum SaverInstallState {
+    case notInstalled, outdated, current
+}
+
 /// Installs the bundled screensaver into ~/Library/Screen Savers. Like the
 /// login item, this needs the installed .app (the bare SwiftPM executable
 /// has no Resources to copy from).
 final class SaverInstallModel: ObservableObject {
-    @Published var installed = false
+    @Published var state = SaverInstallState.notInstalled
     @Published var lastError: String?
+
+    static let revisionInfoKey = "NESWallpaperSaverRevision"
+    static let promptedRevisionKey = "PromptedSaverRevision"
 
     private static let defaultBundledURL = Bundle.main
         .url(forResource: "NES Wallpaper", withExtension: "saver")
@@ -113,22 +120,54 @@ final class SaverInstallModel: ObservableObject {
 
     private let bundledURL: URL?
     private let destinationURL: URL
+    private let defaults: UserDefaults
     private let openURL: (URL) -> Void
 
     init(
         bundledURL: URL? = SaverInstallModel.defaultBundledURL,
         destinationURL: URL = SaverInstallModel.defaultDestinationURL,
+        defaults: UserDefaults = .standard,
         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
         self.bundledURL = bundledURL
         self.destinationURL = destinationURL
+        self.defaults = defaults
         self.openURL = openURL
     }
 
     var available: Bool { bundledURL != nil }
+    var installed: Bool { state != .notInstalled }
+
+    var shouldPromptForUpdate: Bool {
+        state == .outdated
+            && defaults.integer(forKey: Self.promptedRevisionKey) < bundledRevision
+    }
+
+    func recordUpdatePrompt() {
+        defaults.set(bundledRevision, forKey: Self.promptedRevisionKey)
+    }
+
+    private var bundledRevision: Int { bundledURL.map(Self.revision) ?? 0 }
+
+    private static func revision(of saver: URL) -> Int {
+        let info = NSDictionary(
+            contentsOf: saver.appendingPathComponent("Contents/Info.plist"))
+        return info?[revisionInfoKey] as? Int ?? 0
+    }
+
+    private func refreshState() {
+        if !FileManager.default.fileExists(atPath: destinationURL.path) {
+            state = .notInstalled
+        } else if Self.revision(of: destinationURL) < bundledRevision {
+            state = .outdated
+        } else {
+            state = .current
+        }
+    }
 
     func statusSubtitle(loginItemAvailable: Bool, loginItemEnabled: Bool) -> String {
         guard installed else { return "Not installed" }
+        if state == .outdated { return "Update available" }
         if loginItemAvailable && !loginItemEnabled {
             return "Installed \u{00B7} Launch at Login off"
         }
@@ -136,7 +175,7 @@ final class SaverInstallModel: ObservableObject {
     }
 
     func load() {
-        installed = FileManager.default.fileExists(atPath: destinationURL.path)
+        refreshState()
         lastError = nil
     }
 
@@ -156,7 +195,7 @@ final class SaverInstallModel: ObservableObject {
         } catch {
             lastError = error.localizedDescription
         }
-        installed = fm.fileExists(atPath: destinationURL.path)
+        refreshState()
     }
 
     func uninstall() {
@@ -169,7 +208,7 @@ final class SaverInstallModel: ObservableObject {
         } catch {
             lastError = error.localizedDescription
         }
-        installed = fm.fileExists(atPath: destinationURL.path)
+        refreshState()
     }
 
     // The ScreenSaver pane moved under Wallpaper in macOS 26; the old URL still resolves.
@@ -461,16 +500,21 @@ struct ScreenSaverSetupSheet: View {
             VStack(spacing: 0) {
                 setupStep(
                     number: 1,
-                    completed: saverInstall.installed,
+                    completed: saverInstall.state == .current,
                     title: "Install Screen Saver",
                     subtitle: "Copies NES Wallpaper.saver into ~/Library/Screen Savers.",
                     error: saverInstall.lastError
                 ) {
-                    if saverInstall.installed {
+                    switch saverInstall.state {
+                    case .current:
                         Text("Installed")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                    } else {
+                    case .outdated:
+                        Button("Update") {
+                            saverInstall.install()
+                        }
+                    case .notInstalled:
                         Button("Install") {
                             saverInstall.install()
                         }
@@ -609,12 +653,13 @@ struct ScreenSaverSetupSheet: View {
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let model = SettingsModel()
     private let loginItem = LoginItemModel()
-    private let saverInstall = SaverInstallModel()
+    private let saverInstall: SaverInstallModel
     private let controls = ControlsModel()
     private let updates = UpdatesModel()
     private let tabModel = SettingsTabModel()
 
-    init(menuBar: MenuBarController) {
+    init(menuBar: MenuBarController, saverInstall: SaverInstallModel) {
+        self.saverInstall = saverInstall
         let window = NSWindow(
             contentRect: .zero,
             styleMask: [.titled, .closable, .miniaturizable],

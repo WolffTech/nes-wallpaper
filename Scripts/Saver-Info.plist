@@ -22,6 +22,8 @@
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NESWallpaperSaverRevision</key>
+	<integer>1</integer>
 	<key>NSPrincipalClass</key>
 	<string>NESWallpaperSaverView</string>
 </dict>

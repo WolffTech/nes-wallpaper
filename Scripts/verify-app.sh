@@ -60,6 +60,8 @@ APP_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PLIST")"
 SAVER_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SAVER_PLIST")"
 test "$APP_VERSION" = "$SAVER_VERSION"
 test "$APP_BUILD" = "$SAVER_BUILD"
+SAVER_REVISION="$(/usr/libexec/PlistBuddy -c 'Print :NESWallpaperSaverRevision' "$SAVER_PLIST")"
+test "$SAVER_REVISION" -ge 1
 
 for executable in \
     "$APP_PATH/Contents/MacOS/NESWallpaper" \
