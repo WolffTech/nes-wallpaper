@@ -142,6 +142,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var takeoverHotKey: GlobalHotKey?
     private(set) var updaterController: UpdaterController?
     private var saverBridge: SaverBridge?
+    private let saverInstall = SaverInstallModel()
     private var demand = PlaybackDemand()
     private let libraryQueue = DispatchQueue(label: "content-library-scan", qos: .userInitiated)
     private var startGeneration: UInt64 = 0
@@ -152,6 +153,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let pauseItem = NSMenuItem()
     private let lowPowerItem = NSMenuItem()
     private let takeoverItem = NSMenuItem()
+    private let updateSaverItem = NSMenuItem()
 
     override init() {
         super.init()
@@ -201,6 +203,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        updateSaverItem.title = "Update Screen Saver"
+        updateSaverItem.target = self
+        updateSaverItem.action = #selector(updateSaver)
+        menu.addItem(updateSaverItem)
+
         // KVO on canCheckForUpdates owns this item's enabled state, so it
         // needs no refreshMenuTitles() handling.
         if UpdaterController.available {
@@ -226,13 +233,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             self?.reconcilePlayback(interactive: false)
         }
         saverBridge = bridge
+        saverInstall.load()
         refreshMenuTitles()
 
         // Desktop demand starts enabled for backward compatibility.
         reconcilePlayback(interactive: false)
+
+        RunLoop.main.perform { [weak self] in self?.promptForSaverUpdate() }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        saverInstall.load()
         refreshMenuTitles()
     }
 
@@ -241,6 +252,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         pauseItem.title = demand.userPaused ? "Resume" : "Pause"
         pauseItem.isEnabled = controller != nil
         lowPowerItem.state = WallpaperSettings.load().lowPowerMode ? .on : .off
+        updateSaverItem.isHidden = saverInstall.state != .outdated
         refreshTakeoverItem()
     }
 
@@ -333,9 +345,39 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc func openSettings() {
         if settingsWindow == nil {
-            settingsWindow = SettingsWindowController(menuBar: self)
+            settingsWindow = SettingsWindowController(
+                menuBar: self, saverInstall: saverInstall)
         }
         settingsWindow?.show()
+    }
+
+    private func promptForSaverUpdate() {
+        guard saverInstall.shouldPromptForUpdate else { return }
+        let alert = NSAlert()
+        alert.messageText = "Update Your Screen Saver"
+        alert.informativeText = """
+            The installed NES Wallpaper screen saver is from an older version \
+            and may not display correctly. You can also update it later from \
+            the NES Wallpaper menu.
+            """
+        alert.addButton(withTitle: "Update Screen Saver")
+        alert.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        saverInstall.recordUpdatePrompt()
+        if response == .alertFirstButtonReturn { updateSaver() }
+    }
+
+    @objc private func updateSaver() {
+        saverInstall.install()
+        refreshMenuTitles()
+        guard let error = saverInstall.lastError else { return }
+        let alert = NSAlert()
+        alert.messageText = "Could Not Update Screen Saver"
+        alert.informativeText = error
+        alert.alertStyle = .critical
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     @objc func openBrowser() {

@@ -101,6 +101,10 @@ cp -R .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sp
     .build/out/Products/Debug/PackageFrameworks/
 ```
 
+Updating the app does not replace an installed screen saver. When a change
+requires a newer saver, increment `NESWallpaperSaverRevision` in
+`Scripts/Saver-Info.plist` so the app prompts users to update it.
+
 See [`vendor/VENDOR.md`](vendor/VENDOR.md) for details about the vendored FCEUX
 core.
 

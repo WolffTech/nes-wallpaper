@@ -5,6 +5,13 @@ import XCTest
 @testable import nes_wallpaper
 
 final class SaverInstallModelTests: XCTestCase {
+    private let defaultsSuite = "nes-wallpaper-saver-tests-\(UUID().uuidString)"
+
+    override func tearDown() {
+        UserDefaults.standard.removePersistentDomain(forName: defaultsSuite)
+        super.tearDown()
+    }
+
     func testInstallCopiesBundleWithoutOpeningSystemSettings() throws {
         try withTempDirectory { dir in
             let bundled = dir.appendingPathComponent("Bundled.saver")
@@ -77,6 +84,51 @@ final class SaverInstallModelTests: XCTestCase {
         }
     }
 
+    func testSaverWithoutRevisionIsOutdatedUntilUpdated() throws {
+        try withTempDirectory { dir in
+            let model = try makeModel(in: dir, bundledRevision: 1)
+            try writeSaver(at: installedURL(in: dir), revision: nil)
+
+            model.load()
+            XCTAssertEqual(model.state, .outdated)
+            XCTAssertEqual(
+                model.statusSubtitle(loginItemAvailable: true, loginItemEnabled: false),
+                "Update available")
+
+            model.install()
+            XCTAssertEqual(model.state, .current)
+            XCTAssertFalse(model.shouldPromptForUpdate)
+        }
+    }
+
+    func testMissingSaverNeverPrompts() throws {
+        try withTempDirectory { dir in
+            let model = try makeModel(in: dir, bundledRevision: 1)
+
+            model.load()
+
+            XCTAssertEqual(model.state, .notInstalled)
+            XCTAssertFalse(model.shouldPromptForUpdate)
+        }
+    }
+
+    func testUpdatePromptAppearsOncePerBundledRevision() throws {
+        try withTempDirectory { dir in
+            try writeSaver(at: installedURL(in: dir), revision: 1)
+
+            let model = try makeModel(in: dir, bundledRevision: 2)
+            model.load()
+            XCTAssertTrue(model.shouldPromptForUpdate)
+            model.recordUpdatePrompt()
+            XCTAssertFalse(model.shouldPromptForUpdate)
+            XCTAssertEqual(model.state, .outdated)
+
+            let newerModel = try makeModel(in: dir, bundledRevision: 3)
+            newerModel.load()
+            XCTAssertTrue(newerModel.shouldPromptForUpdate)
+        }
+    }
+
     func testUninstallRemovesInstalledBundle() throws {
         try withTempDirectory { dir in
             let destination = dir.appendingPathComponent("NES Wallpaper.saver")
@@ -106,7 +158,7 @@ final class SaverInstallModelTests: XCTestCase {
                 bundledURL: nil,
                 destinationURL: destination,
                 openURL: { _ in })
-            model.installed = true
+            model.state = .current
 
             model.uninstall()
 
@@ -134,7 +186,7 @@ final class SaverInstallModelTests: XCTestCase {
             destinationURL: URL(fileURLWithPath: "/nonexistent/NES Wallpaper.saver"),
             openURL: { _ in })
 
-        model.installed = false
+        model.state = .notInstalled
         XCTAssertEqual(
             model.statusSubtitle(loginItemAvailable: true, loginItemEnabled: false),
             "Not installed")
@@ -142,7 +194,7 @@ final class SaverInstallModelTests: XCTestCase {
             model.statusSubtitle(loginItemAvailable: true, loginItemEnabled: true),
             "Not installed")
 
-        model.installed = true
+        model.state = .current
         XCTAssertEqual(
             model.statusSubtitle(loginItemAvailable: true, loginItemEnabled: false),
             "Installed \u{00B7} Launch at Login off")
@@ -152,6 +204,30 @@ final class SaverInstallModelTests: XCTestCase {
         XCTAssertEqual(
             model.statusSubtitle(loginItemAvailable: false, loginItemEnabled: false),
             "Installed")
+    }
+
+    private func installedURL(in dir: URL) -> URL {
+        dir.appendingPathComponent("NES Wallpaper.saver")
+    }
+
+    private func makeModel(in dir: URL, bundledRevision: Int) throws -> SaverInstallModel {
+        let bundled = dir.appendingPathComponent("Bundled-\(bundledRevision).saver")
+        try writeSaver(at: bundled, revision: bundledRevision)
+        return SaverInstallModel(
+            bundledURL: bundled,
+            destinationURL: installedURL(in: dir),
+            defaults: try XCTUnwrap(UserDefaults(suiteName: defaultsSuite)),
+            openURL: { _ in })
+    }
+
+    private func writeSaver(at url: URL, revision: Int?) throws {
+        let contents = url.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        var info: [String: Any] = ["CFBundleShortVersionString": "0.2.0"]
+        info[SaverInstallModel.revisionInfoKey] = revision
+        try PropertyListSerialization
+            .data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
     }
 
     private func withTempDirectory(_ body: (URL) throws -> Void) throws {
